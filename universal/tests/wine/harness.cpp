@@ -204,6 +204,8 @@ static void frame()
 		finish(&g_runtime, nullptr, {0}, {0});
 	if (auto present = event<void(effect_runtime *)>(addon_event::reshade_present))
 		present(&g_runtime);
+	if (auto after = event<void(command_queue *, swapchain *)>(addon_event::finish_present))
+		after(nullptr, nullptr);
 }
 
 static void reload_settings()
@@ -425,7 +427,7 @@ int main(int argc, char **argv)
 	// 2. What it registers.
 	const addon_event wanted[] = {addon_event::init_effect_runtime, addon_event::reshade_begin_effects, addon_event::reshade_finish_effects,
 		addon_event::reshade_reloaded_effects, addon_event::reshade_open_overlay, addon_event::reshade_present, addon_event::present,
-		addon_event::destroy_effect_runtime};
+		addon_event::finish_present, addon_event::destroy_effect_runtime};
 	int registered = 0;
 	for (addon_event ev : wanted)
 	{
@@ -605,6 +607,42 @@ int main(int argc, char **argv)
 		const int osd_commands = FakeDrawOverlay("OSD", &g_runtime);
 		CHECK(osd_commands > 0, "the counter drew nothing");
 		OK("the fps and mouse-to-screen counter is registered on ReShade's on-screen display and draws (%d draw commands)", osd_commands);
+
+		// 9f. The game frame limit waits after the game's present (before its next frame reads the mouse), never before:
+		// a wait before the present would hold back a finished frame and add lag.
+		{
+			FakeSetConfig("UniversalFrameWarp", "GameFpsCap", "50");
+			reload_settings();
+			auto ms = [] {
+				LARGE_INTEGER t, f;
+				QueryPerformanceCounter(&t);
+				QueryPerformanceFrequency(&f);
+				return double(t.QuadPart) * 1000.0 / double(f.QuadPart);
+			};
+			auto before = event<void(effect_runtime *)>(addon_event::reshade_present);
+			auto after = event<void(command_queue *, swapchain *)>(addon_event::finish_present);
+			CHECK(before != nullptr && after != nullptr, "no present events");
+			double waited_before = 0, waited_after = 0;
+			if (before != nullptr && after != nullptr)
+			{
+				after(nullptr, nullptr); // (the limit starts counting here)
+				for (int i = 0; i < 10; i++)
+				{
+					const double a = ms();
+					before(&g_runtime);
+					const double b = ms();
+					after(nullptr, nullptr);
+					waited_before += b - a;
+					waited_after += ms() - b;
+				}
+			}
+			CHECK(waited_before < 20, "ReShade's present waited %.1f ms over 10 frames: the limit holds back finished frames", waited_before);
+			CHECK(waited_after > 170 && waited_after < 260, "10 frames at a limit of 50 fps took %.1f ms after the present, not about 200", waited_after);
+			OK("the game frame limit (50 fps) waits after the game's present (%.0f ms over 10 frames), not before it (%.1f ms)", waited_after,
+				waited_before);
+			FakeSetConfig("UniversalFrameWarp", "GameFpsCap", "0");
+			reload_settings();
+		}
 
 		// 10. The menu, drawn in a real Dear ImGui context.
 		int commands = 0;

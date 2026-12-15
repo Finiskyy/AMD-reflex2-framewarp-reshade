@@ -955,6 +955,13 @@ static void on_present(command_queue *, swapchain *chain, const rect *, const re
 	crash::first("frame: present done");
 }
 
+static void limit_game(int fps);
+
+static void on_finish_present(command_queue *, swapchain *)
+{
+	limit_game(config().game_fps_cap);
+}
+
 static void on_destroy_effect_runtime(effect_runtime *runtime)
 {
 	crash::first("effect runtime going away");
@@ -1316,8 +1323,10 @@ static void on_present_keys(effect_runtime *runtime)
 		say("Universal Frame Warp: calibration discarded (too small a turn)");
 }
 
-// Holds the game to `fps` frames a second, in its own present: like the Unity async timewarp demo's "render the game
-// at 30 fps", so that warped extra frames (at the display's rate) show what reprojection does.
+// Holds the game to `fps` frames a second: like the Unity async timewarp demo's "render the game at 30 fps", and, a few
+// fps below what the game reaches, to keep the card from queueing frames (which adds lag).
+// It waits after the game's present, before the game starts its next frame and reads the mouse for it: waiting before
+// the present would hold back a finished frame, made from mouse movement already old, and add up to a frame of lag.
 static void limit_game(int fps)
 {
 	static uint64_t next_us = 0;
@@ -1346,7 +1355,6 @@ static void on_reshade_present(effect_runtime *runtime)
 {
 	crash::first("frame: ReShade present");
 	on_present_keys(runtime);
-	limit_game(config().game_fps_cap);
 	// The counter: frames a second, and how old the mouse movement in the frame being handed to the display is,
 	// without the warp (as the game drew it) and with it.
 	const uint64_t t = now_us();
@@ -1415,6 +1423,7 @@ static void register_everything()
 	reshade::register_event<reshade::addon_event::reshade_present>(on_reshade_present);
 	reshade::register_event<reshade::addon_event::reshade_finish_effects>(on_finish_effects);
 	reshade::register_event<reshade::addon_event::present>(on_present);
+	reshade::register_event<reshade::addon_event::finish_present>(on_finish_present);
 	reshade::register_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_effect_runtime);
 	extra::set_aim(aim_for_layer);
 	reshade::register_overlay("Universal Frame Warp", draw_overlay);

@@ -57,7 +57,7 @@ Press **F10** to compare the warp on and off. The add-on pauses itself while the
 | Largest warp | Add-on | Limits the turn for one frame (protects against hitches). |
 | Turn around the world's up | Add-on | Experimental. More accurate when you look far up or down, using a pitch estimated from the mouse. |
 | Warped extra frames, Extra frames rate | Add-on | Frame generation by warping (see below). Rate 0 matches the display's refresh. |
-| Limit the game to | Add-on | Holds the game to this many fps (0: no limit). With warped extra frames, shows what async reprojection does. |
+| Limit the game to | Add-on | Holds the game to this many fps (0: no limit). It waits after each present, before the game reads the mouse for its next frame, so it lowers lag instead of adding it. A few fps below what the game reaches, it keeps the GPU from queueing frames. With warped extra frames, it shows what async reprojection does. |
 | Field of view, Field of view is | Effect | Must match the game. |
 | Uncovered edge, Edge blur | Effect | How to fill the strip at the screen's edge that the game never drew. |
 | Keep near things still | Effect | Excludes the first-person weapon (needs depth). |
