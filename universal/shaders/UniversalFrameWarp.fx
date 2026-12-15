@@ -7,7 +7,9 @@
 // Put this effect LAST in ReShade's list. Without the add-on it does nothing.
 //
 // Settings here: what the picture looks like (field of view, edges, the HUD, the first-person weapon).
-// Settings in the add-on's own part of the menu: the mouse (calibration, timing).
+// Settings in the add-on's own part of the menu: the mouse (calibration, timing) and extra frames.
+// With extra frames showing, this effect leaves the picture as it is and the add-on's layer warps it instead, with the
+// same settings.
 
 #include "ReShade.fxh"
 
@@ -92,6 +94,10 @@ sampler UFW_HudMaskSampler { Texture = UFW_HudMaskTex; };
 
 sampler UFW_Color { Texture = ReShade::BackBufferTex; AddressU = CLAMP; AddressV = CLAMP; };
 
+// For the add-on's extra frames: each frame's linear depth (red) and how much of it stays still (green), shared with
+// the add-on's own layer along with the frame.
+texture UFW_AuxTex { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RG16F; };
+
 // Tangents of half the field of view, across and down.
 float2 ufw_lens()
 {
@@ -157,6 +163,11 @@ bool ufw_near(float2 uv)
 float3 ufw_fetch(float2 uv)
 {
 	return tex2Dlod(UFW_Color, float4(uv, 0, 0)).rgb;
+}
+
+float2 PS_UniversalFrameWarpAux(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+{
+	return float2(UFW_NearDepth > 0.0 ? ReShade::GetLinearizedDepth(uv) : 1.0, ufw_still(uv));
 }
 
 float4 PS_UniversalFrameWarp(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
@@ -226,7 +237,13 @@ technique UniversalFrameWarp <
 	             "Needs the UniversalFrameWarp add-on. Keep this effect at the bottom of the list.";
 >
 {
-	pass
+	pass Aux
+	{
+		VertexShader = PostProcessVS;
+		PixelShader = PS_UniversalFrameWarpAux;
+		RenderTarget = UFW_AuxTex;
+	}
+	pass Warp
 	{
 		VertexShader = PostProcessVS;
 		PixelShader = PS_UniversalFrameWarp;

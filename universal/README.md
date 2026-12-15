@@ -15,7 +15,7 @@ It doesn't need `nvngx_latewarp.dll`, DLSS, Streamline or any game-specific code
 | Camera | Read from the game's memory | Calculated from the mouse after a one-time calibration |
 | Movement and third-person cameras | Yes | No: turning only (as with Reflex 2, turning matters most) |
 | HUD | Separated automatically | Stays put inside still areas you mark (crosshair circle, rectangles or a mask image) |
-| Frame generation | DLSS Frame Generation, warped | Stack it with AMD Fluid Motion Frames (see below) |
+| Frame generation | DLSS Frame Generation, warped | **Warped extra frames** on any GPU (D3D11 and D3D12 games), or stacking with AMD Fluid Motion Frames |
 
 ## Install
 
@@ -46,20 +46,32 @@ Press **F10** to compare the warp on and off. The add-on pauses itself while the
 | Vertical sensitivity, Invert vertical | Add-on | For games whose vertical turn rate differs from their horizontal one. |
 | Largest warp | Add-on | Limits the turn for one frame (protects against hitches). |
 | Turn around the world's up | Add-on | Experimental. More accurate when you look far up or down, using a pitch estimated from the mouse. |
+| Warped extra frames, Extra frames rate | Add-on | Frame generation by warping (see below). Rate 0 matches the display's refresh. |
 | Field of view, Field of view is | Effect | Must match the game. |
 | Uncovered edge, Edge blur | Effect | How to fill the strip at the screen's edge that the game never drew. |
 | Keep near things still | Effect | Excludes the first-person weapon (needs depth). |
 | Keep the crosshair still, Still area 1–4 | Effect | Marks HUD areas that are not warped. |
 
-## Frame generation
+## Warped extra frames (frame generation)
 
-A ReShade add-on can't add frames of its own to the game's output. For frame generation on AMD, stack this add-on with a frame generator that works on the finished picture:
+Tick **Warped extra frames** in the add-on's tab. Between the game's frames, the add-on shows the game's newest frame again, each time warped to where the mouse points at that moment. The view turns at your display's refresh rate even when the game renders at 40 or 60 fps. Moving objects, animations and the HUD still update at the game's rate. This is the Reflex 2 idea applied to every refresh, not just once per frame. It works on any GPU.
 
-- **AMD Fluid Motion Frames (AFMF)**: turn it on in AMD Software: Adrenalin Edition (Gaming → Graphics). It runs in the driver after ReShade, so every real frame it interpolates from has already been warped. Check AMD's site for the cards and APIs your driver supports.
-- **Other frame generators that capture the finished picture** behave the same way.
-- **FSR 3 Frame Generation inside the game** (or added with a mod such as OptiScaler) generates frames before ReShade's effects run, so only the real frames get warped. That still helps, but the generated frames between them aren't warped.
+- **Extra frames rate**: **display refresh** (the default) shows one picture per refresh with vsync. Any other number shows that many a second, without waiting for the refresh where Windows allows tearing.
+- **Requirements**: a **D3D11 or D3D12** game in **borderless or windowed** mode, on Windows 10 1703 or newer. Vulkan, OpenGL and D3D9 games aren't supported yet; there, use the single warp or AMD Fluid Motion Frames.
+- The tab shows the layer's state and **Shown fps from game fps** while it runs. Check `ReShade.log` for lines starting with `Universal Frame Warp extra frames`.
 
-A Reflex 2-style frame generator that warps each generated frame to the latest mouse position is the next step for this project. It needs the add-on to present frames itself (see [Roadmap](#roadmap)).
+### How it works
+
+1. After ReShade's effects run, the add-on copies the game's frame into a texture shared with a separate D3D11 device of its own, and signals a shared GPU fence. The effect also writes a small texture with linear depth and the HUD still areas, which is copied alongside.
+2. On its own high-priority thread, the add-on waits for each display refresh (or its own timer), picks the newest copy the GPU has finished and warps it to the current mouse position. It then presents the result in a click-through, topmost window that covers the game's window exactly.
+3. While that layer is visible, every picture you see comes from it: the effect leaves the game's own frames unwarped, so nothing is warped twice. The layer hides itself, and the game's frames show directly again, whenever the warp would pause (menus, the cursor showing, the ReShade menu open, the game out of focus, exclusive fullscreen).
+
+The FOV, edge, near-depth and still-area settings from the effect apply to the layer too. In performance mode the add-on uses the values it saw last.
+
+### With other frame generators
+
+- **AMD Fluid Motion Frames (AFMF)** runs in the driver after ReShade. With **Warped extra frames** off, AFMF interpolates between frames that are already warped. With it on, AFMF would see the layer's window instead of the game, so use one or the other.
+- **FSR 3 Frame Generation inside the game** (or added with a mod such as OptiScaler) generates frames before ReShade's effects run. Only the real frames get warped. Extra frames work on top, but expect extra cost.
 
 For lower latency overall, also turn on **AMD Anti-Lag** in Adrenalin. It's separate from this add-on and they work together.
 
@@ -70,6 +82,7 @@ For lower latency overall, also turn on **AMD Anti-Lag** in Adrenalin. It's sepa
 - **Turning only.** Moving, leaning and recoil aren't predicted. Animations that the camera follows (such as a scripted head bob) aren't reversed.
 - **Controllers aren't supported yet.**
 - **Edges.** When you turn quickly, a strip opens at the edge of the screen that the game never drew. Higher base FPS, **Input delay** or **Edge blur** make it less noticeable.
+- **Extra frames** are new views of an old picture: moving objects and animations step at the game's rate. Screen recorders that capture the game's window see the game's own frames, not the layer. Use display capture to record what you see.
 - **The HUD** moves with the picture unless you mark it as a still area.
 
 ## How it works
@@ -86,7 +99,7 @@ Windows (Visual Studio 2022 or newer with the C++ workload, and Git):
 universal\build.bat
 ```
 
-Linux (cross-compiles with MinGW-w64 and runs the offline checks: core tests, and the shader through ReShade's own FX compiler for HLSL and SPIR-V):
+Linux (cross-compiles with MinGW-w64 and runs the offline checks: core tests, the effect through ReShade's own FX compiler for HLSL and SPIR-V, and the extra frames layer's HLSL through glslang if it's installed):
 
 ```bash
 universal/build.sh
@@ -97,7 +110,7 @@ Output: `universal/build/UniversalFrameWarp.addon64`.
 ## Roadmap
 
 1. Test in games across engines (Unreal, Unity, id Tech, Source, custom engines) and record working **Frame lag** and FOV values for each.
-2. **Generated frames that are warped.** The Cyberpunk add-on's Extra frames approach, made vendor-neutral: present extra warped copies of the latest frame between real frames, using a swap chain of the add-on's own.
+2. Extra frames for Vulkan games (native external-memory sharing), and a counter on the layer itself.
 3. Controller support (read XInput and calibrate the stick's turn rate).
 4. Automatic HUD detection (from the frames themselves, or by recognising a game's UI draw calls).
 5. A latency counter, as in the Cyberpunk add-on.

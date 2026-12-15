@@ -28,7 +28,7 @@ set "PATH=%PATH%;%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 
 if not exist build mkdir build
-cl /nologo /std:c++20 /O2 /EHsc /MD /LD /W3 /permissive- /D_CRT_SECURE_NO_WARNINGS /I "%DEPS%\reshade\include" /I "%DEPS%\imgui" src\universal_warp.cpp /Fo:build\ /Fe:build\UniversalFrameWarp.addon64 /link /NOLOGO /IMPLIB:build\universal_warp.lib user32.lib psapi.lib || exit /b 1
+cl /nologo /std:c++20 /O2 /EHsc /MD /LD /W3 /permissive- /D_CRT_SECURE_NO_WARNINGS /I "%DEPS%\reshade\include" /I "%DEPS%\imgui" src\universal_warp.cpp src\extra_frames.cpp /Fo:build\ /Fe:build\UniversalFrameWarp.addon64 /link /NOLOGO /IMPLIB:build\universal_warp.lib user32.lib psapi.lib d3d11.lib dxgi.lib || exit /b 1
 cl /nologo /std:c++20 /O1 /EHsc tests\core_tests.cpp /Fo:build\ /Fe:build\core_tests.exe >nul || exit /b 1
 build\core_tests.exe || exit /b 1
 echo.

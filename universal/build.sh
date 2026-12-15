@@ -31,11 +31,26 @@ if [ ! -x "$out/fxcheck" ]; then
 fi
 "$out/fxcheck" "$here/shaders/UniversalFrameWarp.fx" "$deps/reshade-shaders/Shaders"
 
+echo "== extra frames layer shader (glslang's HLSL front end, if installed)"
+if command -v glslangValidator >/dev/null; then
+	python3 - "$here/src/extra_frames.cpp" "$out/layer.hlsl" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+a = s.index('static const char *SHADER = R"(') + len('static const char *SHADER = R"(')
+open(sys.argv[2], 'w').write(s[a:s.index(')";', a)])
+PY
+	glslangValidator -D -V -e vs -S vert "$out/layer.hlsl" -o /dev/null >/dev/null
+	glslangValidator -D -V -e ps -S frag "$out/layer.hlsl" -o /dev/null >/dev/null
+	echo "ok: layer shader"
+else
+	echo "skipped (apt install glslang-tools)"
+fi
+
 echo "== add-on (MinGW-w64)"
 # ReShade's headers include <Windows.h>; MinGW's is <windows.h>.
 mkdir -p "$out/shim"
 echo '#include <windows.h>' > "$out/shim/Windows.h"
 x86_64-w64-mingw32-g++ -std=c++20 -O2 -shared -Wall -Wno-attributes -Wno-unused-parameter \
 	-isystem "$out/shim" -isystem "$deps/reshade-src/include" -isystem "$deps/imgui" \
-	"$here/src/universal_warp.cpp" -o "$out/UniversalFrameWarp.addon64" -static -lpsapi
+	"$here/src/universal_warp.cpp" "$here/src/extra_frames.cpp" -o "$out/UniversalFrameWarp.addon64" -static -lpsapi -ld3d11 -ldxgi
 echo "Built $out/UniversalFrameWarp.addon64"

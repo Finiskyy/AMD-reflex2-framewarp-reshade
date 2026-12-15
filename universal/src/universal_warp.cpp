@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "extra_frames.h"
 #include "warp_core.h"
 
 using namespace reshade::api;
@@ -73,6 +74,12 @@ struct Config
 	int toggle_key = VK_F10;
 	bool only_when_cursor_hidden = true;
 	bool take_over_mouse = true;
+	bool extra = false; // warped extra frames
+	int extra_fps = 0;  // 0: the display's refresh rate
+	// The effect's settings, kept for when performance mode hides them.
+	extra::Look look;
+	float fov = 90;
+	int fov_axis = 0;
 };
 static Config g_config;
 static std::mutex g_config_lock;
@@ -92,6 +99,13 @@ static void load_config()
 	reshade::get_config_value(nullptr, SECTION, "ToggleKey", c.toggle_key);
 	reshade::get_config_value(nullptr, SECTION, "OnlyWhenCursorHidden", c.only_when_cursor_hidden);
 	reshade::get_config_value(nullptr, SECTION, "TakeOverMouse", c.take_over_mouse);
+	reshade::get_config_value(nullptr, SECTION, "ExtraFrames", c.extra);
+	reshade::get_config_value(nullptr, SECTION, "ExtraFps", c.extra_fps);
+	reshade::get_config_value(nullptr, SECTION, "EffectFov", c.fov);
+	reshade::get_config_value(nullptr, SECTION, "EffectFovAxis", c.fov_axis);
+	reshade::get_config_value(nullptr, SECTION, "EffectEdgeMode", c.look.edge_mode);
+	reshade::get_config_value(nullptr, SECTION, "EffectEdgeBlur", c.look.edge_blur);
+	reshade::get_config_value(nullptr, SECTION, "EffectNearDepth", c.look.near_depth);
 	std::lock_guard<std::mutex> lock(g_config_lock);
 	g_config = c;
 }
@@ -115,6 +129,13 @@ static void save_config()
 	reshade::set_config_value(nullptr, SECTION, "ToggleKey", c.toggle_key);
 	reshade::set_config_value(nullptr, SECTION, "OnlyWhenCursorHidden", c.only_when_cursor_hidden);
 	reshade::set_config_value(nullptr, SECTION, "TakeOverMouse", c.take_over_mouse);
+	reshade::set_config_value(nullptr, SECTION, "ExtraFrames", c.extra);
+	reshade::set_config_value(nullptr, SECTION, "ExtraFps", c.extra_fps);
+	reshade::set_config_value(nullptr, SECTION, "EffectFov", c.fov);
+	reshade::set_config_value(nullptr, SECTION, "EffectFovAxis", c.fov_axis);
+	reshade::set_config_value(nullptr, SECTION, "EffectEdgeMode", c.look.edge_mode);
+	reshade::set_config_value(nullptr, SECTION, "EffectEdgeBlur", c.look.edge_blur);
+	reshade::set_config_value(nullptr, SECTION, "EffectNearDepth", c.look.near_depth);
 }
 
 static Config config()
@@ -550,6 +571,76 @@ static bool g_effect_found = false;
 static bool g_overlay_open = false;
 static uint64_t g_last_scan_us = 0;
 static bool g_waiting_for_key = false;
+// For the extra frames: the report the frame in hand was simulated with, whether the warp may run, and the pitch guess.
+static uint64_t g_rendered = 0;
+static bool g_warp_allowed = false;
+static std::atomic<float> g_pitch_now{0};
+
+// The layer's aim: from the report its frame was simulated with to where the mouse points now. (The layer's thread.)
+static extra::Turn aim_for_layer(uint64_t rendered, uint64_t now)
+{
+	const Config c = config();
+	const ufw::Warp w = ufw::compute_warp(g_mouse, rendered, now, c.warp);
+	extra::Turn t;
+	t.yaw = static_cast<float>(w.yaw);
+	t.pitch = static_cast<float>(w.pitch);
+	t.camera_pitch = c.warp.world_up ? g_pitch_now.load() : 0.f;
+	t.valid = w.valid;
+	return t;
+}
+
+// The effect's settings that the layer needs too (kept in the add-on's settings: performance mode hides them).
+static void read_look(effect_runtime *runtime)
+{
+	Config c = config();
+	const Config before = c;
+	const auto get_float = [runtime](const char *name, float &value) {
+		if (const effect_uniform_variable v = runtime->find_uniform_variable(EFFECT, name); v != 0)
+			runtime->get_uniform_value_float(v, &value, 1);
+	};
+	const auto get_int = [runtime](const char *name, int &value) {
+		if (const effect_uniform_variable v = runtime->find_uniform_variable(EFFECT, name); v != 0)
+		{
+			int32_t got = value;
+			runtime->get_uniform_value_int(v, &got, 1);
+			value = got;
+		}
+	};
+	get_float("UFW_FOV", c.fov);
+	get_int("UFW_FovAxis", c.fov_axis);
+	get_int("UFW_EdgeMode", c.look.edge_mode);
+	get_float("UFW_EdgeBlur", c.look.edge_blur);
+	get_float("UFW_NearDepth", c.look.near_depth);
+	if (const effect_uniform_variable v = runtime->find_uniform_variable(EFFECT, "UFW_ShowAreas"); v != 0)
+		runtime->get_uniform_value_bool(v, &c.look.show_areas, 1);
+	uint32_t width = 16, height = 9;
+	runtime->get_screenshot_width_and_height(&width, &height);
+	const double aspect = height != 0 ? static_cast<double>(width) / height : 16.0 / 9.0;
+	double tan_x, tan_y;
+	if (c.fov_axis == 2)
+	{
+		ufw::lens(c.fov, true, 4.0 / 3.0, tan_x, tan_y);
+		tan_x = tan_y * aspect;
+	}
+	else
+		ufw::lens(c.fov, c.fov_axis == 0, aspect, tan_x, tan_y);
+	c.look.tan_x = static_cast<float>(tan_x);
+	c.look.tan_y = static_cast<float>(tan_y);
+	if (c.fov != before.fov || c.fov_axis != before.fov_axis || c.look.edge_mode != before.look.edge_mode || c.look.edge_blur != before.look.edge_blur ||
+		c.look.near_depth != before.look.near_depth || c.look.show_areas != before.look.show_areas || c.look.tan_x != before.look.tan_x ||
+		c.look.tan_y != before.look.tan_y)
+	{
+		{
+			std::lock_guard<std::mutex> lock(g_config_lock);
+			g_config.fov = c.fov;
+			g_config.fov_axis = c.fov_axis;
+			g_config.look = c.look;
+		}
+		if (c.fov != before.fov || c.fov_axis != before.fov_axis || c.look.edge_mode != before.look.edge_mode ||
+			c.look.edge_blur != before.look.edge_blur || c.look.near_depth != before.look.near_depth)
+			save_config();
+	}
+}
 
 static bool cursor_visible()
 {
@@ -583,7 +674,10 @@ static void on_begin_effects(effect_runtime *runtime, command_list *, resource_v
 		if (rendered > g_pitch_report)
 			g_pitch.add(b.sum_y - a.sum_y, c.warp);
 		g_pitch_report = rendered;
+		g_pitch_now.store(static_cast<float>(g_pitch.radians()));
 	}
+	g_rendered = rendered;
+	read_look(runtime);
 
 	const effect_uniform_variable warp = runtime->find_uniform_variable(EFFECT, "UFW_Warp");
 	g_effect_found = warp != 0;
@@ -608,18 +702,51 @@ static void on_begin_effects(effect_runtime *runtime, command_list *, resource_v
 	else if (!g_effect_found)
 		why = "UniversalFrameWarp.fx is not loaded (or performance mode hides it)";
 
+	g_warp_allowed = why == nullptr;
+	// With the extra frames' layer over the game, the layer warps every picture: this frame is left as it is.
+	if (why == nullptr && c.extra && (extra::showing() || extra::ready()))
+		why = "";
 	ufw::Warp w;
 	if (why == nullptr)
 		w = ufw::compute_warp(g_mouse, rendered, now, c.warp);
 	g_last_warp = w;
 	g_last_active = why == nullptr && w.valid;
-	g_why_off = why != nullptr ? why : "";
+	g_why_off = why != nullptr ? (why[0] != 0 ? why : "the extra frames' layer warps instead") : "";
 	if (g_effect_found)
 	{
 		const float values[4] = {static_cast<float>(w.yaw), static_cast<float>(w.pitch), g_last_active ? 1.f : 0.f,
 			static_cast<float>(c.warp.world_up ? g_pitch.radians() : 0.0)};
 		runtime->set_uniform_value_float(warp, values, 4);
 	}
+}
+
+static void on_finish_effects(effect_runtime *runtime, command_list *cmd, resource_view rtv, resource_view)
+{
+	const Config c = config();
+	extra::Options options;
+	options.wanted = c.extra && g_anticheat.empty();
+	options.fps = c.extra_fps;
+	options.active = g_warp_allowed;
+	resource aux = {};
+	if (options.wanted)
+		if (const effect_texture_variable texture = runtime->find_texture_variable(EFFECT, "UFW_AuxTex"); texture != 0)
+		{
+			resource_view srv = {}, srv_srgb = {};
+			runtime->get_texture_binding(texture, &srv, &srv_srgb);
+			if (srv.handle != 0)
+				aux = runtime->get_device()->get_resource_from_view(srv);
+		}
+	extra::on_finish_effects(runtime, cmd, rtv, aux, g_rendered, c.look, options);
+}
+
+static void on_present(command_queue *, swapchain *chain, const rect *, const rect *, uint32_t, const rect *)
+{
+	extra::on_present(chain);
+}
+
+static void on_destroy_effect_runtime(effect_runtime *runtime)
+{
+	extra::on_destroy(runtime);
 }
 
 static void on_reloaded_effects(effect_runtime *runtime)
@@ -783,10 +910,26 @@ static void draw_overlay(effect_runtime *runtime)
 		if (c.warp.world_up)
 			ImGui::Text("Pitch guess: %.1f deg", g_pitch.radians() * 180 / ufw::PI);
 	}
-	ImGui::SeparatorText("Frame generation");
-	ImGui::TextWrapped("Stack this with AMD Fluid Motion Frames (Adrenalin: AMD Fluid Motion Frames) or another frame "
-	                   "generator that works on the finished picture: it then interpolates frames that are already "
-	                   "warped. See the README for details.");
+	ImGui::SeparatorText("Extra frames (frame generation by warping)");
+	changed |= ImGui::Checkbox("Warped extra frames", &c.extra);
+	ImGui::SetItemTooltip("Shows the game's newest frame again, warped to where the mouse points by then, between the game's\n"
+	                      "frames: the view turns at the display's rate while the world updates at the game's.\n"
+	                      "D3D11 and D3D12 games, borderless or windowed. Every picture is then shown by the add-on's own layer.");
+	int fps = c.extra_fps;
+	if (ImGui::SliderInt("Extra frames rate", &fps, 0, 500, fps == 0 ? "display refresh" : "%d fps"))
+	{
+		c.extra_fps = fps < 0 ? 0 : fps;
+		changed = true;
+	}
+	ImGui::SetItemTooltip("0: one picture per refresh of the display (vsync). Otherwise this many a second, without vsync where\n"
+	                      "the system allows it (tearing).");
+	if (c.extra)
+	{
+		ImGui::Text("Layer: %s", extra::status().c_str());
+		if (extra::showing())
+			ImGui::Text("Shown %.0f fps from %.0f game fps", extra::shown_fps(), extra::game_fps());
+	}
+	ImGui::TextWrapped("AMD Fluid Motion Frames: use it with this off (it then interpolates warped frames), or use this instead.");
 
 	if (changed)
 	{
@@ -864,9 +1007,14 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 		reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(on_reloaded_effects);
 		reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
 		reshade::register_event<reshade::addon_event::reshade_present>(on_reshade_present);
+		reshade::register_event<reshade::addon_event::reshade_finish_effects>(on_finish_effects);
+		reshade::register_event<reshade::addon_event::present>(on_present);
+		reshade::register_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_effect_runtime);
+		extra::set_aim(aim_for_layer);
 		reshade::register_overlay("Universal Frame Warp", draw_overlay);
 		break;
 	case DLL_PROCESS_DETACH:
+		extra::stop(); // (asks the layer's thread to end; never waits here, under the loader lock)
 		reshade::unregister_addon(module);
 		break;
 	}
