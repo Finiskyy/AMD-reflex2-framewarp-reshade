@@ -98,6 +98,7 @@ struct Config
 	float test_deg = 0;       // check it's working: a fixed turn
 	bool show_areas = false;  // ... uncovered edges red, still areas green
 	float zoom = 0;           // ... zoom out (0: off)
+	int game_fps_cap = 0;     // hold the game to this many frames a second (0: off), to see reprojection at work
 };
 static Config g_config;
 static std::mutex g_config_lock;
@@ -129,6 +130,7 @@ static void load_config()
 	reshade::get_config_value(nullptr, SECTION, "TestTurn", c.test_deg);
 	reshade::get_config_value(nullptr, SECTION, "ShowAreas", c.show_areas);
 	reshade::get_config_value(nullptr, SECTION, "ZoomOut", c.zoom);
+	reshade::get_config_value(nullptr, SECTION, "GameFpsCap", c.game_fps_cap);
 	std::lock_guard<std::mutex> lock(g_config_lock);
 	g_config = c;
 }
@@ -164,6 +166,7 @@ static void save_config()
 	reshade::set_config_value(nullptr, SECTION, "TestTurn", c.test_deg);
 	reshade::set_config_value(nullptr, SECTION, "ShowAreas", c.show_areas);
 	reshade::set_config_value(nullptr, SECTION, "ZoomOut", c.zoom);
+	reshade::set_config_value(nullptr, SECTION, "GameFpsCap", c.game_fps_cap);
 }
 
 static Config config()
@@ -1055,13 +1058,36 @@ static void draw_overlay(effect_runtime *runtime)
 		changed |= ImGui::SliderFloat("Zoom out", &c.zoom, 0, 1, c.zoom <= 0 ? "off" : "%.2f");
 		ImGui::SetItemTooltip("Shows the warped picture smaller, inside an outline, with the screen's frame in grey: turn and watch the\n"
 		                      "picture slide ahead of the game and snap back as the game catches up. For showing it off, not for playing.");
-		if (c.test_deg != 0 || c.zoom > 0 || c.show_areas)
+		// The async timewarp demo's set-up: the game held to 30 fps, the view turned at the display's rate.
+		if (ImGui::Button("Async reprojection demo: game at 30 fps, turning at the display's rate"))
 		{
-			if (ImGui::Button("Back to playing (all three off)"))
+			c.extra = true;
+			c.extra_fps = 0;
+			c.game_fps_cap = 30;
+			c.test_deg = 0;
+			c.zoom = 0;
+			changed = true;
+		}
+		ImGui::SetItemTooltip("Turns on warped extra frames and holds the game to 30 fps. Close this menu and turn: the view should turn\n"
+		                      "as smoothly as at your display's refresh rate while people and cars move at 30. Then compare with the\n"
+		                      "extra frames off. The game's own frame generation must be off.");
+		if (c.game_fps_cap > 0 && c.extra)
+		{
+			if (g_fg_factor > 1)
+				ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), "Turn off the game's own frame generation: warped extra frames wait for it.");
+			else if (!extra::showing())
+				ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), "Extra frames layer: %s", extra::status().c_str());
+			else
+				ImGui::Text("Shown %.0f fps from %.0f game fps", extra::shown_fps(), extra::game_fps());
+		}
+		if (c.test_deg != 0 || c.zoom > 0 || c.show_areas || c.game_fps_cap > 0)
+		{
+			if (ImGui::Button("Back to playing (checks off, no frame limit)"))
 			{
 				c.test_deg = 0;
 				c.zoom = 0;
 				c.show_areas = false;
+				c.game_fps_cap = 0;
 				changed = true;
 			}
 		}
@@ -1228,6 +1254,16 @@ static void draw_overlay(effect_runtime *runtime)
 		if (extra::showing())
 			ImGui::Text("Shown %.0f fps from %.0f game fps", extra::shown_fps(), extra::game_fps());
 	}
+	{
+		int cap = c.game_fps_cap;
+		if (ImGui::SliderInt("Limit the game to", &cap, 0, 120, cap == 0 ? "no limit" : "%d fps"))
+		{
+			c.game_fps_cap = cap < 0 ? 0 : cap;
+			changed = true;
+		}
+		ImGui::SetItemTooltip("To see reprojection at work, as in the async timewarp demo: hold the game to, say, 30 fps with warped\n"
+		                      "extra frames on. Turning stays as smooth as the display, while the world moves at 30. 0 to play normally.");
+	}
 	ImGui::TextWrapped("AMD Fluid Motion Frames: use it with this off (it then interpolates warped frames), or use this instead.");
 
 	if (changed)
@@ -1267,10 +1303,37 @@ static void on_present_keys(effect_runtime *runtime)
 		say("Universal Frame Warp: calibration discarded (too small a turn)");
 }
 
+// Holds the game to `fps` frames a second, in its own present: like the Unity async timewarp demo's "render the game
+// at 30 fps", so that warped extra frames (at the display's rate) show what reprojection does.
+static void limit_game(int fps)
+{
+	static uint64_t next_us = 0;
+	if (fps <= 0)
+	{
+		next_us = 0;
+		return;
+	}
+	const uint64_t interval = 1000000 / static_cast<uint64_t>(fps);
+	uint64_t now = now_us();
+	if (next_us == 0 || now > next_us + interval)
+		next_us = now; // (first frame, or the game fell behind: start again from now)
+	while (now < next_us)
+	{
+		const uint64_t left = next_us - now;
+		if (left > 2000)
+			Sleep(static_cast<DWORD>((left - 1500) / 1000));
+		else
+			YieldProcessor();
+		now = now_us();
+	}
+	next_us += interval;
+}
+
 static void on_reshade_present(effect_runtime *runtime)
 {
 	crash::first("frame: ReShade present");
 	on_present_keys(runtime);
+	limit_game(config().game_fps_cap);
 	// The counter: frames a second, and how old the mouse movement in the frame being handed to the display is,
 	// without the warp (as the game drew it) and with it.
 	const uint64_t t = now_us();

@@ -57,6 +57,7 @@ Press **F10** to compare the warp on and off. The add-on pauses itself while the
 | Largest warp | Add-on | Limits the turn for one frame (protects against hitches). |
 | Turn around the world's up | Add-on | Experimental. More accurate when you look far up or down, using a pitch estimated from the mouse. |
 | Warped extra frames, Extra frames rate | Add-on | Frame generation by warping (see below). Rate 0 matches the display's refresh. |
+| Limit the game to | Add-on | Holds the game to this many fps (0: no limit). With warped extra frames, shows what async reprojection does. |
 | Field of view, Field of view is | Effect | Must match the game. |
 | Uncovered edge, Edge blur | Effect | How to fill the strip at the screen's edge that the game never drew. |
 | Keep near things still | Effect | Excludes the first-person weapon (needs depth). |
@@ -75,6 +76,14 @@ Tick **Warped extra frames** in the add-on's tab. Between the game's frames, the
 - **Extra frames rate**: **display refresh** (the default) shows one picture per refresh with vsync. Any other number shows that many a second, without waiting for the refresh where Windows allows tearing.
 - **Requirements**: a **D3D11 or D3D12** game in **borderless or windowed** mode, on Windows 10 1703 or newer. Vulkan, OpenGL and D3D9 games aren't supported yet; there, use the single warp or AMD Fluid Motion Frames.
 - The tab shows the layer's state and **Shown fps from game fps** while it runs. Check `ReShade.log` for lines starting with `Universal Frame Warp extra frames`.
+
+### Async reprojection, as in the timewarp demo
+
+The 2022 Unity async timewarp demo renders the scene at a low rate (say 30 fps). It then shows the last rendered frame at every display refresh, re-aimed at the camera's current direction: each pixel's view ray is turned by the rotation since that frame was rendered and looked up in the old frame. Warped extra frames do the same thing to a game's frames. The single warp (Reflex 2 style) only makes each game frame's turn newer. It adds no frames, so at 50 fps turning still looks like 50 fps.
+
+To see it, open **Check it's working** and press **Async reprojection demo**. That turns on warped extra frames and holds the game to 30 fps (**Limit the game to**, `GameFpsCap` in the ini). Close the menu and turn: the view turns at your display's rate while the world moves at 30. Press **Back to playing** to remove the limit. The game's own frame generation must be off. Exclusive fullscreen hides the layer, so use borderless.
+
+The demo can also move the view sideways, by raymarching the old frame's depth. That needs the player's movement, which a mouse-only add-on doesn't know, so only turning is reprojected here.
 
 ### How it works
 
