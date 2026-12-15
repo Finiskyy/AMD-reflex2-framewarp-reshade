@@ -98,10 +98,11 @@ class FrameHistory
 {
 public:
 	static constexpr uint32_t DEPTH = 8;
-	void push(uint64_t game_took)
+	void push(uint64_t game_took, uint64_t read_us = 0)
 	{
 		frames_++;
 		took_[frames_ % DEPTH] = game_took;
+		read_us_[frames_ % DEPTH] = read_us;
 	}
 	// The report the frame on screen was simulated with, if the game shows a frame `lag` frames after it reads
 	// the mouse for it (0: read, simulated and shown in the same frame).
@@ -113,12 +114,115 @@ public:
 			return took_[1 % DEPTH] * (frames_ > 0);
 		return took_[(frames_ - lag) % DEPTH];
 	}
+	// When the game read the mouse for that frame (as pushed; 0 if unknown).
+	uint64_t rendered_read_us(uint32_t lag) const
+	{
+		if (lag >= DEPTH - 1)
+			lag = DEPTH - 2;
+		if (frames_ <= lag)
+			return 0;
+		return read_us_[(frames_ - lag) % DEPTH];
+	}
 	uint64_t frames() const { return frames_; }
 	void clear() { *this = {}; }
 
 private:
 	uint64_t took_[DEPTH] = {};
+	uint64_t read_us_[DEPTH] = {};
 	uint64_t frames_ = 0;
+};
+
+// The game's own frame generation (FSR 3, DLSS, XeSS frame generation): it shows frames the game did not simulate,
+// made between two it did. The game then reads the mouse once for every two (or more) frames shown, so while the mouse
+// moves, about half the frames shown come with no read. Fed once per frame shown.
+class FrameGenDetector
+{
+public:
+	// game_read: the game read the mouse since the previous frame shown; mouse_moved: reports arrived meanwhile.
+	void frame(bool game_read, bool mouse_moved)
+	{
+		if (!mouse_moved)
+			return; // (a still mouse tells nothing: the game has nothing to read)
+		window_[count_ % WINDOW] = !game_read;
+		count_++;
+		if (count_ < WINDOW)
+			return;
+		int unread = 0;
+		for (uint32_t i = 0; i < WINDOW; i++)
+			unread += window_[i];
+		const double share = static_cast<double>(unread) / WINDOW;
+		// (With hysteresis: games that read the mouse late in a frame now and then miss one.)
+		if (factor_ == 1 && share > 0.35)
+			factor_ = share > 0.6 ? 3 : 2;
+		else if (factor_ > 1 && share < 0.2)
+			factor_ = 1;
+		else if (factor_ > 1)
+			factor_ = share > 0.6 ? 3 : 2;
+	}
+	// Frames shown for each frame the game simulates: 1 without frame generation.
+	int factor() const { return factor_; }
+	void reset() { *this = {}; }
+
+private:
+	static constexpr uint32_t WINDOW = 48;
+	bool window_[WINDOW] = {};
+	uint64_t count_ = 0;
+	int factor_ = 1;
+};
+
+// How long ago the camera of the frame being shown was read from the mouse, for games with frame generation. Frames
+// shown are evenly spaced, and a made-up frame shows the camera halfway between two simulated ones, so one delay fits
+// every frame shown: it is measured on the simulated ones, and the warp then aims at the mouse as it was that long ago.
+class ShownDelay
+{
+public:
+	// A simulated frame: shown at now_us, made from the mouse as read at read_us.
+	void simulated(uint64_t now_us, uint64_t read_us)
+	{
+		if (read_us == 0 || read_us > now_us)
+			return;
+		const double d = static_cast<double>(now_us - read_us);
+		if (d > 250000)
+			return; // (a stall, or a game that stopped reading)
+		delay_us_ = delay_us_ == 0 ? d : delay_us_ + (d - delay_us_) * 0.1;
+	}
+	uint64_t delay_us() const { return static_cast<uint64_t>(delay_us_); }
+	void reset() { delay_us_ = 0; }
+
+private:
+	double delay_us_ = 0;
+};
+
+// Averages for the on-screen counter, over about half a second.
+class Average
+{
+public:
+	void add(double v, uint64_t now_us)
+	{
+		sum_ += v;
+		n_++;
+		if (!started_)
+		{
+			started_ = true;
+			start_us_ = now_us;
+		}
+		if (now_us - start_us_ >= 500000)
+		{
+			value_ = sum_ / n_;
+			rate_ = n_ * 1e6 / static_cast<double>(now_us - start_us_);
+			sum_ = 0;
+			n_ = 0;
+			start_us_ = now_us;
+		}
+	}
+	double value() const { return value_; } // the last half second's mean
+	double rate() const { return rate_; }   // and how many a second were added
+	void reset() { *this = {}; }
+
+private:
+	double sum_ = 0, value_ = 0, rate_ = 0;
+	uint64_t n_ = 0, start_us_ = 0;
+	bool started_ = false;
 };
 
 struct Settings

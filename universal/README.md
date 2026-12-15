@@ -32,7 +32,15 @@ It doesn't need `nvngx_latewarp.dll`, DLSS, Streamline or any game-specific code
 4. **Keep the HUD still.** Use **Keep the crosshair still** for a crosshair drawn into the picture. Mark a minimap or health bar with **Still area 1–4** (left, top, right and bottom, each from 0 to 1). Use **Show still areas** to see them. To use a full mask, set `UFW_HUD_MASK=1` in the effect's preprocessor definitions and put a screen-sized `UFW_HudMask.png` (white marks the HUD) in `reshade-shaders\Textures`.
 5. **First-person weapon** (optional). If ReShade's depth works in the game (check with `DisplayDepth.fx`), raise **Keep near things still** until your hands and gun stop shaking.
 
-**To check it's working:** the add-on's tab says what the warp did in the last second before you opened the menu, for example "Working: warped 58 of 60 frames". The warp itself pauses while the menu is open. Under **Check it's working**, **Show uncovered edges** tints the strip the warp reveals at the screen's edge red. Close the menu and flick the mouse to see it. **Test turn** turns the picture by a fixed amount, even with the menu open.
+**To check it's working:** the add-on's tab, in the Add-ons tab of ReShade's menu, has everything:
+- **Effect status:** whether `UniversalFrameWarp.fx` is on and last in the list, with **Turn it on** and **Move it last** buttons. If ReShade's effects are toggled off, it says so.
+- **Summary:** what the warp did in the last second before the menu opened, such as "Working: warped 58 of 60 frames". The warp itself pauses while the menu is open.
+- **Check it's working:**
+  - **Test turn** turns the picture by a fixed amount, even with the menu open. If the picture moves, the effect runs.
+  - **Show uncovered edges** tints the strip the warp reveals red. Close the menu and turn steadily.
+  - **Zoom out** shows the warped picture smaller, inside a yellow outline, with the screen's own frame in grey. Turn, and the picture slides ahead of the game, then snaps back as the game catches up. This is the warp at work, for showing it off rather than playing.
+  - These three reach the effect through a live uniform, so they work in Performance Mode too.
+- **On-screen counter** (on by default), in ReShade's on-screen display: frames per second, and **mouse to screen**. That's how old the mouse movement in a frame is when it's handed to the display, as the game drew it and with the warp. The display's own delay adds the same amount to both.
 
 Press **F10** to compare the warp on and off. The add-on pauses itself while the cursor is showing (menus), while the ReShade menu is open and while the game isn't in front.
 
@@ -53,6 +61,12 @@ Press **F10** to compare the warp on and off. The add-on pauses itself while the
 | Uncovered edge, Edge blur | Effect | How to fill the strip at the screen's edge that the game never drew. |
 | Keep near things still | Effect | Excludes the first-person weapon (needs depth). |
 | Keep the crosshair still, Still area 1–4 | Effect | Marks HUD areas that are not warped. |
+
+## The game's own frame generation
+
+With FSR 3, DLSS or XeSS frame generation on in the game, every other frame shown is made up between two the game simulated. The add-on detects this while the mouse moves: the game then reads the mouse only for every other frame. You can also set it in **The game's frame generation**. With frame generation on, the warp aims by time instead of by frame. Frames shown are evenly spaced, and a made-up frame shows the camera halfway between two simulated ones. So the warp turns every frame by what the mouse did since a fixed delay before it was shown, made-up frames included. The add-on measures that delay on the simulated frames. Warped extra frames stay off then. AMD Fluid Motion Frames runs later, in the driver, and makes its frames between warped ones; nothing needs setting for it.
+
+This is checked in a simulation (the core tests), not yet in a game with frame generation. If a turn judders with it on, try **Frame lag** one higher or lower.
 
 ## Warped extra frames (frame generation)
 

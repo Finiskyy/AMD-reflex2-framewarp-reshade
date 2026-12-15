@@ -93,6 +93,11 @@ struct Config
 	extra::Look look;
 	float fov = 90;
 	int fov_axis = 0;
+	bool osd = true;          // the on-screen counter (fps, mouse-to-screen time)
+	int game_fg = 0;          // the game's own frame generation: 0 detect, 1 none, 2 on
+	float test_deg = 0;       // check it's working: a fixed turn
+	bool show_areas = false;  // ... uncovered edges red, still areas green
+	float zoom = 0;           // ... zoom out (0: off)
 };
 static Config g_config;
 static std::mutex g_config_lock;
@@ -119,6 +124,11 @@ static void load_config()
 	reshade::get_config_value(nullptr, SECTION, "EffectEdgeMode", c.look.edge_mode);
 	reshade::get_config_value(nullptr, SECTION, "EffectEdgeBlur", c.look.edge_blur);
 	reshade::get_config_value(nullptr, SECTION, "EffectNearDepth", c.look.near_depth);
+	reshade::get_config_value(nullptr, SECTION, "Counter", c.osd);
+	reshade::get_config_value(nullptr, SECTION, "GameFrameGen", c.game_fg);
+	reshade::get_config_value(nullptr, SECTION, "TestTurn", c.test_deg);
+	reshade::get_config_value(nullptr, SECTION, "ShowAreas", c.show_areas);
+	reshade::get_config_value(nullptr, SECTION, "ZoomOut", c.zoom);
 	std::lock_guard<std::mutex> lock(g_config_lock);
 	g_config = c;
 }
@@ -149,6 +159,11 @@ static void save_config()
 	reshade::set_config_value(nullptr, SECTION, "EffectEdgeMode", c.look.edge_mode);
 	reshade::set_config_value(nullptr, SECTION, "EffectEdgeBlur", c.look.edge_blur);
 	reshade::set_config_value(nullptr, SECTION, "EffectNearDepth", c.look.near_depth);
+	reshade::set_config_value(nullptr, SECTION, "Counter", c.osd);
+	reshade::set_config_value(nullptr, SECTION, "GameFrameGen", c.game_fg);
+	reshade::set_config_value(nullptr, SECTION, "TestTurn", c.test_deg);
+	reshade::set_config_value(nullptr, SECTION, "ShowAreas", c.show_areas);
+	reshade::set_config_value(nullptr, SECTION, "ZoomOut", c.zoom);
 }
 
 static Config config()
@@ -628,6 +643,52 @@ struct Recent
 	const char *why = "";
 };
 static Recent g_this_second, g_last_second;
+
+// The game's own frame generation, and the time-based aim it needs.
+static ufw::FrameGenDetector g_fg;
+static ufw::ShownDelay g_shown_delay;
+static ufw::FrameHistory g_game_frames; // one per frame the game simulated (a frame shown after a read)
+static uint64_t g_prev_reads = 0, g_prev_newest = 0;
+static int g_fg_factor = 1;
+
+// The on-screen counter.
+static ufw::Average g_latency_game, g_latency_warp, g_frame_ms;
+static uint64_t g_begin_us = 0, g_content_read_us = 0, g_last_present_us = 0;
+
+// The effect's state in ReShade (checked twice a second).
+static bool g_technique_on = true, g_effects_on = true, g_effect_last = true, g_perf_mode = false;
+static uint64_t g_effect_check_us = 0;
+
+static void check_effect(effect_runtime *runtime)
+{
+	const effect_technique ours = UFW_RET(runtime, find_technique, EFFECT, "UniversalFrameWarp");
+	g_technique_on = ours != 0 && runtime->get_technique_state(ours);
+	g_effects_on = runtime->get_effects_state();
+	bool perf = false;
+	reshade::get_config_value(runtime, "GENERAL", "PerformanceMode", perf);
+	g_perf_mode = perf;
+	// Last among the effects that are on (anything after it would be drawn unwarped over the warped picture).
+	effect_technique last = {0};
+	runtime->enumerate_techniques(nullptr, [&last](effect_runtime *rt, effect_technique t) {
+		if (rt->get_technique_state(t))
+			last = t;
+	});
+	g_effect_last = ours == 0 || last == 0 || last.handle == ours.handle;
+}
+
+static void move_effect_last(effect_runtime *runtime)
+{
+	const effect_technique ours = UFW_RET(runtime, find_technique, EFFECT, "UniversalFrameWarp");
+	if (ours == 0)
+		return;
+	std::vector<effect_technique> order;
+	runtime->enumerate_techniques(nullptr, [&order, ours](effect_runtime *, effect_technique t) {
+		if (t.handle != ours.handle)
+			order.push_back(t);
+	});
+	order.push_back(ours);
+	runtime->reorder_techniques(order.size(), order.data());
+}
 static uint64_t g_second_start_us = 0;
 
 static void count_frame(uint64_t now)
@@ -743,8 +804,38 @@ static void on_begin_effects(effect_runtime *runtime, command_list *, resource_v
 		say("Universal Frame Warp: %s", c.enabled ? "on" : "off");
 	}
 
-	g_frames.push(g_game_took.load(std::memory_order_acquire));
-	const uint64_t rendered = g_frames.rendered(c.warp.frame_lag);
+	// Did the game read the mouse since the previous frame (and did the mouse move)? With the game's own frame
+	// generation, about every other frame shown comes with no read.
+	const uint64_t reads = g_game_reads.load(std::memory_order_relaxed), newest = g_mouse.newest();
+	const bool read_since = reads != g_prev_reads, moved = newest != g_prev_newest;
+	g_prev_reads = reads;
+	g_prev_newest = newest;
+	g_fg.frame(read_since, moved);
+	g_fg_factor = c.game_fg == 1 ? 1 : c.game_fg == 2 ? std::max(2, g_fg.factor()) : g_fg.factor();
+
+	const uint64_t took_now = g_game_took.load(std::memory_order_acquire), read_us = g_game_last_read_us.load(std::memory_order_relaxed);
+	g_frames.push(took_now, read_us);
+	if (read_since)
+	{
+		g_game_frames.push(took_now, read_us);
+		if (g_fg_factor > 1)
+			g_shown_delay.simulated(now, g_game_frames.rendered_read_us(c.warp.frame_lag));
+	}
+	if (g_fg_factor == 1)
+		g_shown_delay.reset();
+
+	// The report the frame being shown was made from. With frame generation, by time: every frame shown (made-up
+	// ones too) shows the mouse as it was a steady delay before.
+	uint64_t rendered = g_frames.rendered(c.warp.frame_lag);
+	uint64_t content_read = g_frames.rendered_read_us(c.warp.frame_lag);
+	if (g_fg_factor > 1 && g_shown_delay.delay_us() > 0 && now > g_shown_delay.delay_us())
+	{
+		content_read = now - g_shown_delay.delay_us();
+		if (const uint64_t by_time = g_mouse.at_or_before(content_read, newest); by_time != 0)
+			rendered = by_time;
+	}
+	g_begin_us = now;
+	g_content_read_us = read_us != 0 && now - read_us < 200000 ? content_read : 0; // (only while the game reads the mouse)
 
 	if (c.warp.world_up)
 	{
@@ -761,6 +852,11 @@ static void on_begin_effects(effect_runtime *runtime, command_list *, resource_v
 	crash::first("frame: finding the effect");
 	const effect_uniform_variable warp = UFW_RET(runtime, find_uniform_variable, EFFECT, "UFW_Warp");
 	g_effect_found = warp != 0;
+	if (now - g_effect_check_us > 500000)
+	{
+		g_effect_check_us = now;
+		check_effect(runtime);
+	}
 
 	const char *why = nullptr;
 	if (!g_anticheat.empty())
@@ -781,6 +877,10 @@ static void on_begin_effects(effect_runtime *runtime, command_list *, resource_v
 		why = "calibrating";
 	else if (!g_effect_found)
 		why = "UniversalFrameWarp.fx is not loaded (or performance mode hides it)";
+	else if (!g_effects_on)
+		why = "ReShade's effects are toggled off (its effects toggle key)";
+	else if (!g_technique_on)
+		why = "the effect is off: tick Universal Frame Warp in ReShade's Home tab";
 
 	g_warp_allowed = why == nullptr;
 	// With the extra frames' layer over the game, the layer warps every picture: this frame is left as it is.
@@ -798,6 +898,12 @@ static void on_begin_effects(effect_runtime *runtime, command_list *, resource_v
 			static_cast<float>(c.warp.world_up ? g_pitch.radians() : 0.0)};
 		crash::first("frame: handing the warp to the effect");
 		runtime->set_uniform_value_float(warp, values, 4);
+		// The menu's own controls for checking it works (live in performance mode too).
+		if (const effect_uniform_variable control = UFW_RET(runtime, find_uniform_variable, EFFECT, "UFW_Control"); control != 0)
+		{
+			const float controls[4] = {static_cast<float>(c.test_deg * ufw::PI / 180), c.show_areas ? 1.f : 0.f, std::max(0.f, c.zoom), 0.f};
+			runtime->set_uniform_value_float(control, controls, 4);
+		}
 	}
 	if (!g_overlay_open)
 		count_frame(now);
@@ -809,7 +915,8 @@ static void on_finish_effects(effect_runtime *runtime, command_list *cmd, resour
 	crash::first("frame: finish effects");
 	const Config c = config();
 	extra::Options options;
-	options.wanted = c.extra && g_anticheat.empty();
+	// (Not with the game's own frame generation, nor while zoomed out or test-turned: those are for the game's frames.)
+	options.wanted = c.extra && g_anticheat.empty() && g_fg_factor == 1 && c.zoom <= 0 && c.test_deg == 0;
 	options.fps = c.extra_fps;
 	options.active = g_warp_allowed;
 	resource aux = {};
@@ -821,7 +928,9 @@ static void on_finish_effects(effect_runtime *runtime, command_list *cmd, resour
 			if (srv.handle != 0)
 				aux = UFW_RET(runtime->get_device(), get_resource_from_view, srv);
 		}
-	extra::on_finish_effects(runtime, cmd, rtv, aux, g_rendered, c.look, options);
+	extra::Look look = c.look;
+	look.show_areas = look.show_areas || c.show_areas;
+	extra::on_finish_effects(runtime, cmd, rtv, aux, g_rendered, look, options);
 	crash::first("frame: finish effects done");
 }
 
@@ -870,6 +979,8 @@ static const char *key_name(int key)
 	return text;
 }
 
+static void draw_osd(effect_runtime *);
+
 static void draw_overlay(effect_runtime *runtime)
 {
 	crash::first("menu: drawing the add-on's tab");
@@ -900,34 +1011,92 @@ static void draw_overlay(effect_runtime *runtime)
 			ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Not warping before this menu opened: %s", r.why);
 	}
 
+	// The effect, as ReShade has it.
+	if (!g_effect_found)
+		ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "UniversalFrameWarp.fx is not loaded: copy it to reshade-shaders\\Shaders.");
+	else
+	{
+		if (!g_effects_on)
+			ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "ReShade's effects are toggled off (its effects toggle key in the Settings tab).");
+		if (!g_technique_on)
+		{
+			ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "The effect is off: nothing is warped.");
+			ImGui::SameLine();
+			if (ImGui::Button("Turn it on"))
+				if (const effect_technique t = UFW_RET(runtime, find_technique, EFFECT, "UniversalFrameWarp"); t != 0)
+				{
+					runtime->set_technique_state(t, true);
+					g_effect_check_us = 0;
+				}
+		}
+		else if (!g_effect_last)
+		{
+			ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "The effect is not last: effects after it are drawn unwarped.");
+			ImGui::SameLine();
+			if (ImGui::Button("Move it last"))
+			{
+				move_effect_last(runtime);
+				g_effect_check_us = 0;
+			}
+		}
+		else
+			ImGui::TextDisabled("The effect is on and last.%s", g_perf_mode ? " (Performance mode is on: fine for playing.)" : "");
+	}
+
 	// Seeing it work.
 	if (ImGui::CollapsingHeader("Check it's working", ImGuiTreeNodeFlags_DefaultOpen))
 	{
-		if (const effect_uniform_variable v = UFW_RET(runtime, find_uniform_variable, EFFECT, "UFW_ShowAreas"); v != 0)
+		changed |= ImGui::Checkbox("Show uncovered edges (red) and still areas (green)", &c.show_areas);
+		ImGui::SetItemTooltip("Close this menu and turn steadily: a red band at the leading edge of the screen is the part of the\n"
+		                      "picture the game had not drawn yet, revealed by the warp. Turn it off to play.");
+		changed |= ImGui::SliderFloat("Test turn (degrees)", &c.test_deg, -10, 10, "%.1f");
+		ImGui::SetItemTooltip("Turns the picture by a fixed amount, even with this menu open: if the picture moves, the effect runs.\n"
+		                      "Leave it at 0 to play.");
+		changed |= ImGui::SliderFloat("Zoom out", &c.zoom, 0, 1, c.zoom <= 0 ? "off" : "%.2f");
+		ImGui::SetItemTooltip("Shows the warped picture smaller, inside an outline, with the screen's frame in grey: turn and watch the\n"
+		                      "picture slide ahead of the game and snap back as the game catches up. For showing it off, not for playing.");
+		if (c.test_deg != 0 || c.zoom > 0 || c.show_areas)
 		{
-			bool show = false;
-			runtime->get_uniform_value_bool(v, &show, 1);
-			if (ImGui::Checkbox("Show uncovered edges (red) and still areas (green)", &show))
-				runtime->set_uniform_value_bool(v, &show, 1);
-			ImGui::TextWrapped("Close this menu and flick the mouse: red strips flashing at the screen's edges are the part of the picture "
-				"the game had not drawn yet, revealed by the warp. Turn it off to play.");
-		}
-		if (const effect_uniform_variable v = UFW_RET(runtime, find_uniform_variable, EFFECT, "UFW_TestYaw"); v != 0)
-		{
-			float test = 0;
-			runtime->get_uniform_value_float(v, &test, 1);
-			if (ImGui::SliderFloat("Test turn (degrees)", &test, -10, 10, "%.1f"))
-				runtime->set_uniform_value_float(v, &test, 1);
-			ImGui::SameLine();
-			if (ImGui::Button("Reset"))
+			if (ImGui::Button("Back to playing (all three off)"))
 			{
-				test = 0;
-				runtime->set_uniform_value_float(v, &test, 1);
+				c.test_deg = 0;
+				c.zoom = 0;
+				c.show_areas = false;
+				changed = true;
 			}
-			ImGui::TextWrapped("Turns the picture by a fixed amount, even with this menu open, to see that the effect runs. Leave it at 0 to play.");
 		}
-		if (!g_effect_found)
-			ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "UniversalFrameWarp.fx is not loaded: tick it in the Home tab, at the bottom of the list.");
+		bool osd = c.osd;
+		if (ImGui::Checkbox("On-screen counter: fps and mouse-to-screen time", &osd))
+		{
+			c.osd = osd;
+			changed = true;
+			if (osd)
+				reshade::register_overlay("OSD", draw_osd);
+			else
+				reshade::unregister_overlay("OSD", draw_osd);
+		}
+		ImGui::SetItemTooltip("Mouse to screen: how old the mouse movement in a frame is when it is handed to the display, as the game\n"
+		                      "drew it and with the warp. The display's own delay comes on top of both, the same for each.");
+	}
+
+	// The game's own frame generation.
+	ImGui::SeparatorText("The game's frame generation");
+	{
+		static const char *modes[] = {"Detect", "The game has none", "The game has it on"};
+		int mode = c.game_fg < 0 || c.game_fg > 2 ? 0 : c.game_fg;
+		if (ImGui::Combo("Frame generation in the game", &mode, modes, 3))
+		{
+			c.game_fg = mode;
+			changed = true;
+		}
+		ImGui::SetItemTooltip("FSR 3, DLSS or XeSS frame generation make up every other frame shown. The warp then aims by time, so\n"
+		                      "made-up frames are warped from the camera halfway between the game's. Detected while the mouse moves.");
+		if (g_fg_factor > 1)
+			ImGui::Text("On: %dx, frames shown %.1f ms after the game reads the mouse (warped extra frames are off)", g_fg_factor,
+				g_shown_delay.delay_us() / 1000.0);
+		else
+			ImGui::TextDisabled("None detected (move the mouse to detect it).");
+		ImGui::TextDisabled("AMD Fluid Motion Frames happens after this, in the driver: it then makes frames between warped ones.");
 	}
 
 	// Calibration.
@@ -1102,6 +1271,43 @@ static void on_reshade_present(effect_runtime *runtime)
 {
 	crash::first("frame: ReShade present");
 	on_present_keys(runtime);
+	// The counter: frames a second, and how old the mouse movement in the frame being handed to the display is,
+	// without the warp (as the game drew it) and with it.
+	const uint64_t t = now_us();
+	if (g_last_present_us != 0 && t > g_last_present_us)
+		g_frame_ms.add(static_cast<double>(t - g_last_present_us) / 1000, t);
+	g_last_present_us = t;
+	if (g_content_read_us != 0 && t >= g_content_read_us && g_begin_us != 0)
+	{
+		const Config c = config();
+		const double game_ms = static_cast<double>(t - g_content_read_us) / 1000;
+		double warp_ms = game_ms;
+		if (g_last_active)
+			warp_ms = std::max(0.0, static_cast<double>(t - g_begin_us) / 1000 + c.warp.delay_ms - c.warp.ahead_ms);
+		g_latency_game.add(game_ms, t);
+		g_latency_warp.add(warp_ms, t);
+	}
+}
+
+static void draw_osd(effect_runtime *)
+{
+	const Config c = config();
+	if (!c.osd)
+		return;
+	const double fps = g_frame_ms.rate();
+	if (g_fg_factor > 1)
+		ImGui::Text("Frame warp  %.0f fps (game %.0f, its frame generation %dx)", fps, fps / g_fg_factor, g_fg_factor);
+	else if (extra::showing())
+		ImGui::Text("Frame warp  %.0f fps shown (game %.0f, warped extra frames)", extra::shown_fps(), extra::game_fps());
+	else
+		ImGui::Text("Frame warp  %.0f fps", fps);
+	const bool reading = g_game_last_read_us.load() != 0 && now_us() - g_game_last_read_us.load() < 1000000;
+	if (!reading)
+		ImGui::Text("Mouse to screen: move the mouse");
+	else if (g_last_active)
+		ImGui::Text("Mouse to screen: game %.1f ms, with the warp %.1f ms", g_latency_game.value(), g_latency_warp.value());
+	else
+		ImGui::Text("Mouse to screen: %.1f ms (warp off: %s)", g_latency_game.value(), g_why_off);
 }
 
 static void on_init_effect_runtime(effect_runtime *)
@@ -1131,6 +1337,8 @@ static void register_everything()
 	reshade::register_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_effect_runtime);
 	extra::set_aim(aim_for_layer);
 	reshade::register_overlay("Universal Frame Warp", draw_overlay);
+	if (config().osd)
+		reshade::register_overlay("OSD", draw_osd);
 }
 
 extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE)

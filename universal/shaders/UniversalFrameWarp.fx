@@ -21,6 +21,9 @@
 // --- Set by the add-on every frame (no initializer, so ReShade's performance mode leaves them live) -------------
 // x: yaw (radians, right positive), y: pitch (radians, up positive), z: 1 to warp, w: how far up the camera looks.
 uniform float4 UFW_Warp < hidden = true; >;
+// Set by the add-on every frame, for its own menu's controls (no initializer either, so that performance mode, which
+// fixes every setting with one, leaves it live): test turn (radians), show areas (1), zoom out (0: off), -.
+uniform float4 UFW_Control < hidden = true; >;
 
 // --- The picture ------------------------------------------------------------------------------------------------
 uniform float UFW_FOV <
@@ -169,17 +172,50 @@ float2 PS_UniversalFrameWarpAux(float4 pos : SV_Position, float2 uv : TEXCOORD) 
 	return float2(UFW_NearDepth > 0.0 ? ReShade::GetLinearizedDepth(uv) : 1.0, ufw_still(uv));
 }
 
+bool ufw_show_areas()
+{
+	return UFW_ShowAreas || UFW_Control.y > 0.5;
+}
+
+// Zoom out: the warped picture drawn smaller, inside a frame of the screen, with what lies around it (nothing the game
+// drew) shown dark. It shows the warp at work: the picture slides as the mouse turns and snaps back as the game
+// catches up. For showing it off; not for playing.
+float4 ufw_zoomed_out(float2 uv, float yaw, float pitch)
+{
+	const float zoom = 1.0 + UFW_Control.z;
+	// The screen sees `zoom` times wider than the game's camera: where this pixel's ray lands in the game's picture.
+	const float2 wide = (uv - 0.5) * zoom + 0.5;
+	const float3 found = ufw_source(wide, yaw, pitch, UFW_Warp.w);
+	const float2 from = found.xy;
+	// The game's picture's outline (about 2 pixels wide), and the screen's own middle, for reference.
+	const float2 px = BUFFER_PIXEL_SIZE * zoom * 2.0;
+	const bool inside = found.z != 0.0 && all(from >= 0.0) && all(from <= 1.0);
+	const bool outline = found.z != 0.0 && all(from >= -px) && all(from <= 1.0 + px) && !(all(from >= px) && all(from <= 1.0 - px));
+	if (outline)
+		return float4(1.0, 0.8, 0.2, 1.0);
+	float3 c = inside ? ufw_fetch(from) : float3(0.06, 0.06, 0.07);
+	// Where the unwarped picture would be: a thin grey frame.
+	const float2 ref = abs(wide - 0.5);
+	const float2 refpx = BUFFER_PIXEL_SIZE * zoom;
+	if (max(ref.x - 0.5, ref.y - 0.5) <= 0.0 && max(ref.x - 0.5 + refpx.x, ref.y - 0.5 + refpx.y) > 0.0)
+		c = lerp(c, float3(0.5, 0.5, 0.5), 0.8);
+	return float4(c, 1.0);
+}
+
 float4 PS_UniversalFrameWarp(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
 	const float3 here = ufw_fetch(uv);
-	const float yaw = UFW_Warp.x + radians(UFW_TestYaw);
-	const float pitch = UFW_Warp.y;
-	if ((UFW_Warp.z < 0.5 && UFW_TestYaw == 0.0) || (yaw == 0.0 && pitch == 0.0))
+	const float test = radians(UFW_TestYaw) + UFW_Control.x;
+	const float yaw = (UFW_Warp.z < 0.5 ? 0.0 : UFW_Warp.x) + test;
+	const float pitch = UFW_Warp.z < 0.5 ? 0.0 : UFW_Warp.y;
+	if (UFW_Control.z > 0.0)
+		return ufw_zoomed_out(uv, yaw, pitch);
+	if (yaw == 0.0 && pitch == 0.0)
 		return float4(here, 1.0);
 
 	const float still = ufw_still(uv);
 	if (still >= 1.0 || ufw_near(uv))
-		return float4(UFW_ShowAreas ? lerp(here, float3(0, 1, 0), 0.3) : here, 1.0);
+		return float4(ufw_show_areas() ? lerp(here, float3(0, 1, 0), 0.3) : here, 1.0);
 
 	const float3 found = ufw_source(uv, yaw, pitch, UFW_Warp.w);
 	float2 from = found.xy;
@@ -220,12 +256,12 @@ float4 PS_UniversalFrameWarp(float4 pos : SV_Position, float2 uv : TEXCOORD) : S
 			}
 			picture = sum / 17.0;
 		}
-		if (UFW_ShowAreas)
-			picture = lerp(picture, float3(1, 0, 0), 0.4);
 	}
+	if (outside && ufw_show_areas())
+		picture = lerp(picture, float3(1, 0, 0), 0.4);
 
 	float3 result = lerp(picture, here, still);
-	if (UFW_ShowAreas && still > 0.0)
+	if (ufw_show_areas() && still > 0.0)
 		result = lerp(result, float3(0, 1, 0), 0.3 * still);
 	return float4(result, 1.0);
 }

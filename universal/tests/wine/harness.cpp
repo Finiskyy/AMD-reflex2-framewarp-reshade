@@ -78,6 +78,22 @@ struct Runtime : stub_effect_runtime
 	std::map<std::string, uint64_t> handles;
 	std::map<uint64_t, float> floats[4];
 	float warp[4] = {-1, -1, -1, -1};
+	float control[4] = {-1, -1, -1, -1};
+	bool technique_on = true;
+	int reorders = 0;
+	bool get_technique_state(effect_technique t) const override { return t.handle == 1 && technique_on; }
+	void set_technique_state(effect_technique t, bool on) override
+	{
+		if (t.handle == 1)
+			technique_on = on;
+	}
+	bool get_effects_state() const override { return true; }
+	void enumerate_techniques(const char *, void (*callback)(effect_runtime *, effect_technique, void *), void *user_data) override
+	{
+		if (effect_loaded)
+			callback(this, {1}, user_data);
+	}
+	void reorder_techniques(size_t, const effect_technique *) override { reorders++; }
 	int warps = 0;
 	int key_pressed = 0;
 	bool effect_loaded = true;
@@ -88,8 +104,8 @@ struct Runtime : stub_effect_runtime
 	{
 		if (!effect_loaded || effect == nullptr || strcmp(effect, "UniversalFrameWarp.fx") != 0)
 			return {0};
-		static const char *known[] = {"UFW_Warp", "UFW_FOV", "UFW_FovAxis", "UFW_EdgeMode", "UFW_EdgeBlur", "UFW_NearDepth", "UFW_ShowAreas"};
-		for (uint64_t i = 0; i < 7; i++)
+		static const char *known[] = {"UFW_Warp", "UFW_FOV", "UFW_FovAxis", "UFW_EdgeMode", "UFW_EdgeBlur", "UFW_NearDepth", "UFW_ShowAreas", "UFW_Control"};
+		for (uint64_t i = 0; i < 8; i++)
 			if (strcmp(name, known[i]) == 0)
 				return {i + 1};
 		return {0};
@@ -101,6 +117,8 @@ struct Runtime : stub_effect_runtime
 			memcpy(warp, values, sizeof(warp));
 			warps++;
 		}
+		if (v.handle == 8 && count == 4)
+			memcpy(control, values, sizeof(control));
 	}
 	void get_uniform_value_float(effect_uniform_variable v, float *values, size_t count, size_t) const override
 	{
@@ -554,6 +572,39 @@ int main(int argc, char **argv)
 		reload_settings();
 		frame();
 		OK("a cursor set to none counts as hidden (the warp runs); a visible arrow pauses it");
+
+		// 9c. The effect turned off in ReShade's list: no warp, and the reason says so.
+		g_runtime.technique_on = false;
+		Sleep(600); // (the add-on checks the effect twice a second)
+		frame();
+		CHECK(g_runtime.warp[2] == 0.f, "warping with the effect off");
+		g_runtime.technique_on = true;
+		Sleep(600);
+		frame();
+		CHECK(g_runtime.warp[2] == 1.f, "not warping with the effect back on");
+		OK("with the effect off in ReShade's list there is no warp (and the menu says so)");
+
+		// 9d. The menu's checking tools reach the effect through its live control uniform: test turn, show areas, zoom out.
+		FakeSetConfig("UniversalFrameWarp", "TestTurn", "3");
+		FakeSetConfig("UniversalFrameWarp", "ShowAreas", "1");
+		FakeSetConfig("UniversalFrameWarp", "ZoomOut", "0.5");
+		reload_settings();
+		frame();
+		CHECK(std::fabs(g_runtime.control[0] - 3 * 3.14159265f / 180) < 1e-5f && g_runtime.control[1] == 1.f && g_runtime.control[2] == 0.5f,
+			"control %f %f %f", g_runtime.control[0], g_runtime.control[1], g_runtime.control[2]);
+		FakeSetConfig("UniversalFrameWarp", "TestTurn", "0");
+		FakeSetConfig("UniversalFrameWarp", "ShowAreas", "0");
+		FakeSetConfig("UniversalFrameWarp", "ZoomOut", "0");
+		reload_settings();
+		frame();
+		CHECK(g_runtime.control[0] == 0.f && g_runtime.control[1] == 0.f && g_runtime.control[2] == 0.f, "control not cleared");
+		OK("test turn, show areas and zoom out reach the effect through UFW_Control (live in performance mode too)");
+
+		// 9e. The on-screen counter: registered as ReShade's "OSD" overlay, drawn with the menu closed.
+		CHECK(FakeOverlay("OSD") != nullptr, "no OSD overlay registered");
+		const int osd_commands = FakeDrawOverlay("OSD", &g_runtime);
+		CHECK(osd_commands > 0, "the counter drew nothing");
+		OK("the fps and mouse-to-screen counter is registered on ReShade's on-screen display and draws (%d draw commands)", osd_commands);
 
 		// 10. The menu, drawn in a real Dear ImGui context.
 		int commands = 0;

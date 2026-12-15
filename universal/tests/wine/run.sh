@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the Windows side of the add-on under Wine (after universal/build.sh), with a software GPU:
 #   1. the extra frames layer's shader on Wine's D3D11, checked pixel by pixel against warp_core.h;
-#   2. the effect's HLSL (as ReShade generates it for D3D11) through D3DCompile;
+#   2. the effect's HLSL (as ReShade generates it for D3D11) through D3DCompile, and its warp pass run and checked;
 #   3. the real add-on loaded into a stand-in game with a stand-in ReShade (harness.cpp), and again with a stand-in
 #      anti-cheat loaded.
 # Needs: wine (64-bit), Xvfb, python3, x86_64-w64-mingw32-g++, clang.
@@ -19,10 +19,12 @@ inc="-isystem $uni/build/shim -isystem $deps/reshade-src/include -isystem $deps/
 echo "== building the Wine tests"
 $CXX "$here/layer_test.cpp" -o "$out/layer_test.exe" -ld3d11 -ld3dcompiler
 $CXX "$here/hlsl_compile.cpp" -o "$out/hlsl_compile.exe" -ld3dcompiler
+$CXX "$here/effect_test.cpp" -o "$out/effect_test.exe" -ld3d11 -ld3dcompiler -ldxguid
 python3 "$here/gen_mock.py" "$deps/reshade-src/include" "$out/stub_runtime.h" find_uniform_variable set_uniform_value_float \
 	get_uniform_value_float get_uniform_value_int get_uniform_value_bool find_texture_variable find_technique is_key_down \
 	is_key_pressed get_screenshot_width_and_height get_device get_hwnd get_api get_back_buffer get_resource_from_view \
-	get_resource_desc get_resource_view_desc
+	get_resource_desc get_resource_view_desc get_technique_state \
+	set_technique_state get_effects_state enumerate_techniques reorder_techniques
 src="$deps/reshade-src/source"
 # (ReShade's own Dear ImGui function table, compiled as ReShade compiles it.)
 $CXX -c -DImTextureID=ImU64 -DRESHADE_API_LIBRARY_EXPORT -DRESHADE_GUI=1 -DRESHADE_ADDON=1 $inc -I "$src" \
@@ -68,6 +70,8 @@ for f in "$out"/hlsl_raw/*.hlsl; do
 	cp "$out/hlsl_raw/$b.entries" "$out/hlsl/"
 done
 (cd "$out" && run hlsl_compile.exe $(cd "$out" && ls hlsl/*.hlsl))
+echo "== 2b. the effect's warp pass on D3D11: test turn, the warp, show areas, zoom out"
+run effect_test.exe hlsl/fx_1920x1080_mask0_perf0.hlsl
 
 echo "== 3. the add-on in a stand-in game"
 run harness.exe UniversalFrameWarp.addon64

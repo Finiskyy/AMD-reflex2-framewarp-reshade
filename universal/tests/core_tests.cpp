@@ -2,6 +2,7 @@
 #include "../src/warp_core.h"
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 
 static int failures = 0;
 #define CHECK(cond)                                                                \
@@ -152,8 +153,91 @@ static void pitch_estimate()
 	CHECK(near(p.radians(), 0, 1e-9));
 }
 
+// A game with frame generation: it simulates 60 frames a second, reading the mouse at the start of each, and shows
+// 120: each simulated frame 25 ms after its read, and a made-up one (the camera halfway between two simulated frames)
+// half a frame before it. The mouse sends a report every millisecond, 1 count each (the camera turns steadily).
+static void frame_generation()
+{
+	static ufw::Timeline<16384> mouse;
+	ufw::FrameGenDetector detector;
+	ufw::ShownDelay delay;
+	const uint64_t frame = 16667, shown_after = 25000;
+	uint64_t t = 1000;
+	auto feed_until = [&](uint64_t until) {
+		while (t <= until)
+		{
+			mouse.push(1, 0, t);
+			t += 1000;
+		}
+	};
+	struct Shown
+	{
+		uint64_t at, content_read;
+		bool simulated;
+	};
+	double worst = 0;
+	uint64_t last_read = 0;
+	bool read_since = false;
+	for (int n = 2; n < 200; n++)
+	{
+		const uint64_t read_prev = 100000 + (n - 1) * frame, read = 100000 + n * frame;
+		const Shown shown[2] = {{read + shown_after - frame / 2, (read_prev + read) / 2, false}, {read + shown_after, read, true}};
+		for (const Shown &one : shown)
+		{
+			feed_until(one.at);
+			// (The game reads the mouse for later frames meanwhile: note any read since the last frame shown.)
+			const uint64_t newest_read = 100000 + ((one.at - 100000) / frame) * frame;
+			read_since = newest_read != last_read;
+			last_read = newest_read;
+			detector.frame(read_since, true);
+			if (one.simulated)
+				delay.simulated(one.at, one.content_read);
+			if (n > 60)
+			{
+				// What the warp aims from: the mouse as it was `delay` before the frame is shown.
+				const uint64_t from = mouse.at_or_before(one.at - delay.delay_us(), mouse.newest());
+				const double truth = static_cast<double>(one.at - one.content_read) / 1000; // counts turned since its camera
+				const double got = static_cast<double>(mouse.at(mouse.newest()).sum_x - mouse.at(from).sum_x);
+				worst = std::max(worst, std::fabs(got - truth));
+			}
+		}
+	}
+	CHECK(detector.factor() == 2);
+	CHECK(near(static_cast<double>(delay.delay_us()), 25000, 200));
+	// Within a count or two (a report a millisecond): made-up frames are warped from halfway, as they show.
+	CHECK(worst <= 2.0);
+	printf("frame generation: detected %dx, shown %.1f ms after the read, worst warp error %.1f counts\n", detector.factor(),
+		delay.delay_us() / 1000.0, worst);
+
+	// Without frame generation, a read comes with every frame shown.
+	ufw::FrameGenDetector plain;
+	for (int i = 0; i < 300; i++)
+		plain.frame(i % 17 != 0, true); // (now and then a read lands late)
+	CHECK(plain.factor() == 1);
+	// And a still mouse tells nothing either way.
+	for (int i = 0; i < 300; i++)
+		plain.frame(false, false);
+	CHECK(plain.factor() == 1);
+	// 3x (multi frame generation).
+	ufw::FrameGenDetector triple;
+	for (int i = 0; i < 300; i++)
+		triple.frame(i % 3 == 0, true);
+	CHECK(triple.factor() == 3);
+
+	ufw::Average avg;
+	for (uint64_t i = 0; i <= 60; i++)
+		avg.add(i % 2 ? 10 : 20, i * 10000);
+	CHECK(near(avg.value(), 15, 0.5) && near(avg.rate(), 100, 3));
+
+	ufw::FrameHistory h;
+	h.push(10, 1000);
+	h.push(20, 2000);
+	CHECK(h.rendered(1) == 10 && h.rendered_read_us(1) == 1000 && h.rendered_read_us(0) == 2000);
+}
+
 int main()
 {
+	frame_generation();
 	timeline();
 	history();
 	warp();
