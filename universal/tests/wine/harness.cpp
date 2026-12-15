@@ -128,7 +128,8 @@ struct Runtime : stub_effect_runtime
 		*h = 1440;
 	}
 	resource get_back_buffer(uint32_t index) override { return {100 + index}; }
-	device *get_device() override { return &dev; }
+	bool broken_device = false;
+	device *get_device() override { return broken_device ? reinterpret_cast<device *>(16) : &dev; }
 	void *get_hwnd() const override { return window; }
 };
 
@@ -268,6 +269,10 @@ int main(int argc, char **argv)
 	if (argc < 2)
 		return 2;
 	const bool anticheat = argc > 2 && strcmp(argv[2], "anticheat") == 0;
+	// "crash": the stand-in hands the add-on a broken device, so it crashes; run.sh then reads its crash report.
+	const bool crash_test = argc > 2 && strcmp(argv[2], "crash") == 0;
+	if (crash_test)
+		SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX); // (no debugger for the crash)
 
 	const HMODULE host = LoadLibraryW(L"fake_reshade.dll");
 	CHECK(host != nullptr, "fake_reshade.dll not loaded");
@@ -335,6 +340,33 @@ int main(int argc, char **argv)
 	CHECK(description != nullptr && strlen(*description) > 20, "DESCRIPTION export");
 	OK("the add-on loads (all its imports resolve), registers with ReShade and exports NAME \"%s\"", name ? *name : "?");
 	Sleep(200); // (the add-on's mouse thread starts once DllMain has returned)
+
+	// Its debug file, next to it: the steps so far.
+	{
+		std::string path = argv[1];
+		const size_t slash = path.find_last_of("\\/");
+		path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "UniversalFrameWarp-debug.txt";
+		std::string text;
+		if (FILE *f = fopen(path.c_str(), "rb"))
+		{
+			char buffer[4096];
+			text.assign(buffer, fread(buffer, 1, sizeof(buffer), f));
+			fclose(f);
+		}
+		CHECK(text.find("Universal Frame Warp") != std::string::npos && text.find("load: done") != std::string::npos,
+			"the debug file says how far loading got: [%s]", text.c_str());
+		OK("UniversalFrameWarp-debug.txt is written next to the add-on, with the steps of loading");
+	}
+
+	if (crash_test)
+	{
+		FakeSetConfig("UniversalFrameWarp", "ExtraFrames", "1");
+		reload_settings();
+		g_runtime.broken_device = true;
+		frame();
+		printf("FAIL: the add-on did not crash\n");
+		return 1;
+	}
 
 	// 2. What it registers.
 	const addon_event wanted[] = {addon_event::init_effect_runtime, addon_event::reshade_begin_effects, addon_event::reshade_finish_effects,

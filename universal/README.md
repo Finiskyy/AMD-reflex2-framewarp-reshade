@@ -75,6 +75,17 @@ The FOV, edge, near-depth and still-area settings from the effect apply to the l
 
 For lower latency overall, also turn on **AMD Anti-Lag** in Adrenalin. It's separate from this add-on and they work together.
 
+## If the game crashes
+
+The add-on writes `UniversalFrameWarp-debug.txt` next to itself each time the game starts. The file lists each step the first time it happens: loading, the game's raw input calls, the first frame, the menu and extra frames. If the game crashes with the add-on's code involved, or the crash is unhandled, the file also gets the exception, the faulting address and the call chain, as `module+offset`. Send that file, the last lines of `ReShade.log` and the game's name.
+
+To narrow it down, set these in the `[UniversalFrameWarp]` section of `ReShade.ini`, one at a time:
+- `TakeOverMouse=0` hooks nothing and leaves the mouse alone. The warp stays off, but the add-on still loads and draws its tab.
+- `ExtraFrames=0` turns extra frames off.
+- `Enabled=0` turns the warp off.
+
+The release zip has `UniversalFrameWarp.debug`, the debug info for that exact build. With it, `x86_64-w64-mingw32-addr2line -f -C -i -e UniversalFrameWarp.debug <address>` turns an offset in the report into a function and a line. The address is the add-on's ImageBase from `objdump -p` plus the offset.
+
 ## Limits
 
 - **Single-player games only.** The add-on refuses to hook anything if it finds EasyAntiCheat, BattlEye or another anti-cheat. Never use it online.

@@ -31,6 +31,11 @@
 
 #include "extra_frames.h"
 #include "msvc_abi.h"
+#include "crash_report.h"
+
+#ifndef UFW_BUILD
+#define UFW_BUILD "(local build)"
+#endif
 #include "warp_core.h"
 
 using namespace reshade::api;
@@ -234,6 +239,7 @@ static LRESULT CALLBACK mouse_proc(HWND window, UINT message, WPARAM wparam, LPA
 {
 	if (message == WM_INPUT)
 	{
+		crash::first("mouse: first raw input report");
 		struct
 		{
 			RAWINPUTHEADER header;
@@ -280,6 +286,7 @@ static void take_over_registration();
 // waits for it.
 static DWORD WINAPI mouse_thread(void *)
 {
+	crash::first("mouse: thread started");
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 	WNDCLASSW cls = {};
 	cls.lpfnWndProc = mouse_proc;
@@ -293,7 +300,9 @@ static DWORD WINAPI mouse_thread(void *)
 		say("Universal Frame Warp: no window for the mouse (error %lu); the warp stays off", GetLastError());
 		return 1;
 	}
+	crash::first("mouse: window made");
 	take_over_registration();
+	crash::first("mouse: waiting for raw input");
 	MSG message;
 	while (GetMessageW(&message, nullptr, 0, 0) > 0)
 		DispatchMessageW(&message);
@@ -328,6 +337,7 @@ static GetProcAddressFn *g_real_get_proc = nullptr;
 
 static BOOL WINAPI on_register_raw_input_devices(PCRAWINPUTDEVICE devices, UINT count, UINT size)
 {
+	crash::first("game: RegisterRawInputDevices");
 	if (!config().take_over_mouse || devices == nullptr || size != sizeof(RAWINPUTDEVICE) || count == 0 || count > 64)
 		return g_real_register(devices, count, size);
 	// (A game that registers right after the add-on loaded: its window for the mouse may still be on its way.)
@@ -379,6 +389,7 @@ static UINT copy_kept(uint64_t report, UINT command, LPVOID data, PUINT size, UI
 
 static UINT WINAPI on_get_raw_input_data(HRAWINPUT input, UINT command, LPVOID data, PUINT size, UINT header_size)
 {
+	crash::first("game: GetRawInputData");
 	if ((reinterpret_cast<uintptr_t>(input) & MADE_UP_MASK) != MADE_UP)
 		return g_real_get_data(input, command, data, size, header_size);
 	const uint64_t report = reinterpret_cast<uintptr_t>(input) & ~MADE_UP_MASK;
@@ -392,6 +403,7 @@ static UINT WINAPI on_get_raw_input_data(HRAWINPUT input, UINT command, LPVOID d
 // add-on's window), so the ones passed on and not read yet are added after whatever the system hands over.
 static UINT WINAPI on_get_raw_input_buffer(PRAWINPUT data, PUINT size, UINT header_size)
 {
+	crash::first("game: GetRawInputBuffer");
 	UINT got = g_real_get_buffer(data, size, header_size);
 	if (data == nullptr || size == nullptr || got == static_cast<UINT>(-1) || header_size != sizeof(RAWINPUTHEADER) || !g_taken.load())
 		return got;
@@ -485,6 +497,7 @@ static const Hook HOOKS[] = {
 
 static FARPROC WINAPI on_get_proc_address(HMODULE module, LPCSTR name)
 {
+	crash::first("game: GetProcAddress");
 	FARPROC found = g_real_get_proc(module, name);
 	if (found == nullptr || reinterpret_cast<uintptr_t>(name) <= 0xFFFF)
 		return found;
@@ -675,6 +688,7 @@ static bool cursor_visible()
 
 static void on_begin_effects(effect_runtime *runtime, command_list *, resource_view, resource_view)
 {
+	crash::first("frame: begin effects");
 	const uint64_t now = now_us();
 	if (g_anticheat.empty() && now - g_last_scan_us > 2000000)
 	{
@@ -702,8 +716,10 @@ static void on_begin_effects(effect_runtime *runtime, command_list *, resource_v
 		g_pitch_now.store(static_cast<float>(g_pitch.radians()));
 	}
 	g_rendered = rendered;
+	crash::first("frame: reading the effect's settings");
 	read_look(runtime);
 
+	crash::first("frame: finding the effect");
 	const effect_uniform_variable warp = UFW_RET(runtime, find_uniform_variable, EFFECT, "UFW_Warp");
 	g_effect_found = warp != 0;
 
@@ -741,12 +757,15 @@ static void on_begin_effects(effect_runtime *runtime, command_list *, resource_v
 	{
 		const float values[4] = {static_cast<float>(w.yaw), static_cast<float>(w.pitch), g_last_active ? 1.f : 0.f,
 			static_cast<float>(c.warp.world_up ? g_pitch.radians() : 0.0)};
+		crash::first("frame: handing the warp to the effect");
 		runtime->set_uniform_value_float(warp, values, 4);
 	}
+	crash::first("frame: begin effects done");
 }
 
 static void on_finish_effects(effect_runtime *runtime, command_list *cmd, resource_view rtv, resource_view)
 {
+	crash::first("frame: finish effects");
 	const Config c = config();
 	extra::Options options;
 	options.wanted = c.extra && g_anticheat.empty();
@@ -762,20 +781,25 @@ static void on_finish_effects(effect_runtime *runtime, command_list *cmd, resour
 				aux = UFW_RET(runtime->get_device(), get_resource_from_view, srv);
 		}
 	extra::on_finish_effects(runtime, cmd, rtv, aux, g_rendered, c.look, options);
+	crash::first("frame: finish effects done");
 }
 
 static void on_present(command_queue *, swapchain *chain, const rect *, const rect *, uint32_t, const rect *)
 {
+	crash::first("frame: present");
 	extra::on_present(chain);
+	crash::first("frame: present done");
 }
 
 static void on_destroy_effect_runtime(effect_runtime *runtime)
 {
+	crash::first("effect runtime going away");
 	extra::on_destroy(runtime);
 }
 
 static void on_reloaded_effects(effect_runtime *runtime)
 {
+	crash::first("effects reloaded");
 	// Make sure the effect is on and stays last, and say so if it is missing.
 	const effect_technique technique = UFW_RET(runtime, find_technique, EFFECT, "UniversalFrameWarp");
 	if (technique == 0)
@@ -784,6 +808,7 @@ static void on_reloaded_effects(effect_runtime *runtime)
 
 static bool on_open_overlay(effect_runtime *, bool open, input_source)
 {
+	crash::first("ReShade menu opened or closed");
 	g_overlay_open = open;
 	return false; // (never stops it opening)
 }
@@ -806,6 +831,7 @@ static const char *key_name(int key)
 
 static void draw_overlay(effect_runtime *runtime)
 {
+	crash::first("menu: drawing the add-on's tab");
 	Config c = config();
 	bool changed = false;
 
@@ -995,11 +1021,13 @@ static void on_present_keys(effect_runtime *runtime)
 
 static void on_reshade_present(effect_runtime *runtime)
 {
+	crash::first("frame: ReShade present");
 	on_present_keys(runtime);
 }
 
 static void on_init_effect_runtime(effect_runtime *)
 {
+	crash::first("effect runtime starting");
 	load_config();
 }
 
@@ -1008,14 +1036,27 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 	switch (reason)
 	{
 	case DLL_PROCESS_ATTACH:
+		crash::start(module, UFW_BUILD);
+		crash::first("load: registering with ReShade");
 		if (!reshade::register_addon(module))
+		{
+			crash::first("load: ReShade refused the add-on (too old a ReShade, or one without add-on support?)");
+			crash::stop();
 			return FALSE;
+		}
 		g_module = module;
+		crash::first("load: reading settings");
 		load_config();
+		crash::first("load: looking for an anti-cheat");
 		look_for_anticheat();
 		if (!g_anticheat.empty())
 		{
 			say("Universal Frame Warp: anti-cheat found (%s); nothing is hooked. Single-player games only.", g_anticheat.c_str());
+		}
+		else if (!config().take_over_mouse)
+		{
+			crash::first("load: TakeOverMouse=0, so nothing is hooked and the warp stays off");
+			say("Universal Frame Warp: TakeOverMouse is off; nothing is hooked and the warp stays off");
 		}
 		else
 		{
@@ -1024,9 +1065,12 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 			g_real_get_data = &GetRawInputData;
 			g_real_get_buffer = &GetRawInputBuffer;
 			g_real_get_proc = &GetProcAddress;
+			crash::first("load: hooking the game's raw input calls");
 			hook_modules();
+			crash::first("load: starting the mouse thread");
 			start_mouse();
 		}
+		crash::first("load: registering events");
 		reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
 		reshade::register_event<reshade::addon_event::reshade_begin_effects>(on_begin_effects);
 		reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(on_reloaded_effects);
@@ -1037,10 +1081,12 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 		reshade::register_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_effect_runtime);
 		extra::set_aim(aim_for_layer);
 		reshade::register_overlay("Universal Frame Warp", draw_overlay);
+		crash::first("load: done");
 		break;
 	case DLL_PROCESS_DETACH:
 		extra::stop(); // (asks the layer's thread to end; never waits here, under the loader lock)
 		reshade::unregister_addon(module);
+		crash::stop();
 		break;
 	}
 	return TRUE;

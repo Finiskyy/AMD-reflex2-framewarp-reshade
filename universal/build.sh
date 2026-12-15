@@ -53,7 +53,12 @@ echo '#include <windows.h>' > "$out/shim/Windows.h"
 # ReShade and Direct3D are built with MSVC, which returns a member function's struct result through a pointer passed
 # after `this`; GCC doesn't. WIDL_EXPLICIT_AGGREGATE_RETURNS makes MinGW's Direct3D headers call those COM methods the
 # MSVC way (such as ID3D12Device::GetAdapterLuid); src/msvc_abi.h does the same for ReShade's methods.
-x86_64-w64-mingw32-g++ -std=c++20 -O2 -shared -Wall -Wno-attributes -Wno-unused-parameter -DWIDL_EXPLICIT_AGGREGATE_RETURNS \
+x86_64-w64-mingw32-g++ -std=c++20 -O2 -g -shared -Wall -Wno-attributes -Wno-unused-parameter -DWIDL_EXPLICIT_AGGREGATE_RETURNS \
 	-isystem "$out/shim" -isystem "$deps/reshade-src/include" -isystem "$deps/imgui" \
-	"$here/src/universal_warp.cpp" "$here/src/extra_frames.cpp" -o "$out/UniversalFrameWarp.addon64" -static -lpsapi -ld3d11 -ldxgi
+	-DUFW_BUILD="\"$(git -C "$here" describe --always --dirty 2>/dev/null || echo unknown)\"" \
+	"$here/src/universal_warp.cpp" "$here/src/extra_frames.cpp" "$here/src/crash_report.cpp" -o "$out/UniversalFrameWarp.addon64" -static -lpsapi -ld3d11 -ldxgi
+# The debug info goes in a file of its own (to turn a crash report's offsets into functions and lines with
+# x86_64-w64-mingw32-addr2line -f -C -e UniversalFrameWarp.debug <ImageBase + offset>); the add-on is shipped without.
+x86_64-w64-mingw32-objcopy --only-keep-debug "$out/UniversalFrameWarp.addon64" "$out/UniversalFrameWarp.debug"
+x86_64-w64-mingw32-objcopy --strip-debug --add-gnu-debuglink="$out/UniversalFrameWarp.debug" "$out/UniversalFrameWarp.addon64"
 echo "Built $out/UniversalFrameWarp.addon64"

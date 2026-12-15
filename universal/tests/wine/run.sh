@@ -73,4 +73,13 @@ echo "== 3. the add-on in a stand-in game"
 run harness.exe UniversalFrameWarp.addon64
 echo "== 3b. the same, with an anti-cheat loaded"
 run harness.exe UniversalFrameWarp.addon64 anticheat
+echo "== 3c. a crash in the add-on writes its report"
+rm -f "$out/UniversalFrameWarp-debug.txt"
+if run harness.exe UniversalFrameWarp.addon64 crash; then echo "FAIL: the crash test ran to the end"; exit 1; fi
+report="$out/UniversalFrameWarp-debug.txt"
+for want in "frame: finish effects" "extra frames: first look" "access violation, reading 0x" "<- this add-on" "the add-on's last step: extra frames: first look"; do
+	grep -qF "$want" "$report" || { echo "FAIL: the crash report lacks \"$want\":"; cat "$report"; exit 1; }
+done
+echo "ok: the crash report names the add-on's code, the bad address and the last step:"
+sed -n '/=== crash/,/registers:/p' "$report" | head -12 | sed 's/^/    /'
 echo "== all Wine tests passed"

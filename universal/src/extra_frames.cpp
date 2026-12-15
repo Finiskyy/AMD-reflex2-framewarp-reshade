@@ -13,6 +13,7 @@
 #include <imgui.h>
 #include "extra_frames.h"
 #include "msvc_abi.h"
+#include "crash_report.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -226,6 +227,7 @@ static void unsupported(const char *why)
 // Once per device: whether it can share, and which card it is.
 static bool first_look(effect_runtime *runtime)
 {
+	crash::first("extra frames: first look at the game's device");
 	device *const dev = runtime->get_device();
 	if (g_game.dev == dev)
 		return !g_game.unsupported;
@@ -266,6 +268,7 @@ static bool first_look(effect_runtime *runtime)
 // The shared textures, for pictures like these.
 static bool make_textures(const resource_desc &color, const resource_desc *aux)
 {
+	crash::first("extra frames: making the shared textures");
 	for (int i = 0; i < SLOTS; i++)
 	{
 		retire(g_game.color[i], g_game.color_handle[i]);
@@ -639,6 +642,7 @@ static LRESULT CALLBACK layer_proc(HWND window, UINT message, WPARAM wparam, LPA
 
 static bool make_device(Layer &layer, LUID adapter)
 {
+	crash::first("extra frames: making the layer's device");
 	ComPtr<IDXGIFactory1> factory;
 	if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
 		return false;
@@ -746,6 +750,7 @@ static ComPtr<ID3D11ShaderResourceView> open_texture(Layer &layer, HANDLE handle
 
 static bool open_textures(Layer &layer, const Shared &shared)
 {
+	crash::first("extra frames: opening the shared textures");
 	close_textures(layer);
 	if (FAILED(layer.device5->OpenSharedFence(shared.fence, IID_PPV_ARGS(&layer.game_fence))))
 		return false;
@@ -781,6 +786,7 @@ static void close_chain(Layer &layer)
 
 static bool make_chain(Layer &layer, uint32_t width, uint32_t height, DXGI_FORMAT format)
 {
+	crash::first("extra frames: making the layer's window");
 	close_chain(layer);
 	ComPtr<IDXGIFactory2> factory;
 	if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
@@ -879,6 +885,7 @@ static void wait_until(uint64_t us)
 
 static void draw(Layer &layer, const Shared &shared, int slot, const Turn &turn)
 {
+	crash::first("extra frames: drawing a warped frame");
 	Constants c = {};
 	c.warp[0] = turn.yaw;
 	c.warp[1] = turn.pitch;
@@ -922,6 +929,7 @@ static void draw(Layer &layer, const Shared &shared, int slot, const Turn &turn)
 
 static DWORD WINAPI presenter(void *)
 {
+	crash::first("extra frames: layer thread started");
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 	// Window positions in the screen's own pixels, whatever the game's DPI awareness.
 	using SetContext = DPI_AWARENESS_CONTEXT(WINAPI *)(DPI_AWARENESS_CONTEXT);
