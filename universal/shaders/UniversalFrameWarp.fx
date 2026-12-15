@@ -112,8 +112,7 @@ float2 ufw_lens()
 
 float3 ufw_rotate(float3 v, float3 k, float angle)
 {
-	float s, c;
-	sincos(angle, s, c);
+	const float s = sin(angle), c = cos(angle);
 	return v * c + cross(k, v) * s + k * dot(k, v) * (1.0 - c);
 }
 

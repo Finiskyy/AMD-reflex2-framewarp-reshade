@@ -271,7 +271,13 @@ static LRESULT CALLBACK mouse_proc(HWND window, UINT message, WPARAM wparam, LPA
 	return DefWindowProcW(window, message, wparam, lparam);
 }
 
-static DWORD WINAPI mouse_thread(void *ready)
+// Set once the add-on's window for the mouse exists (or could not be made).
+static HANDLE g_mouse_ready = nullptr;
+static void take_over_registration();
+
+// The mouse's thread. Started from DllMain, it runs only once DllMain has returned (the loader lock): so DllMain never
+// waits for it.
+static DWORD WINAPI mouse_thread(void *)
 {
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 	WNDCLASSW cls = {};
@@ -280,9 +286,13 @@ static DWORD WINAPI mouse_thread(void *ready)
 	cls.lpszClassName = L"UniversalFrameWarpMouse";
 	RegisterClassW(&cls);
 	g_mouse_window = CreateWindowExW(0, cls.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_module, nullptr);
-	SetEvent(static_cast<HANDLE>(ready));
+	SetEvent(g_mouse_ready);
 	if (g_mouse_window == nullptr)
+	{
+		say("Universal Frame Warp: no window for the mouse (error %lu); the warp stays off", GetLastError());
 		return 1;
+	}
+	take_over_registration();
 	MSG message;
 	while (GetMessageW(&message, nullptr, 0, 0) > 0)
 		DispatchMessageW(&message);
@@ -319,6 +329,9 @@ static BOOL WINAPI on_register_raw_input_devices(PCRAWINPUTDEVICE devices, UINT 
 {
 	if (!config().take_over_mouse || devices == nullptr || size != sizeof(RAWINPUTDEVICE) || count == 0 || count > 64)
 		return g_real_register(devices, count, size);
+	// (A game that registers right after the add-on loaded: its window for the mouse may still be on its way.)
+	if (g_mouse_window == nullptr && g_mouse_ready != nullptr)
+		WaitForSingleObject(g_mouse_ready, 1000);
 	RAWINPUTDEVICE mine[64];
 	memcpy(mine, devices, count * sizeof(RAWINPUTDEVICE));
 	bool taking = false, leaving = false;
@@ -529,18 +542,24 @@ static void hook_modules()
 	}
 }
 
-// Once: the window, and the mouse if the game has registered for it already.
+// Once, from DllMain: the mouse's thread (which makes its window), without waiting for it.
 static void start_mouse()
 {
-	const HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	const HANDLE thread = ready != nullptr ? CreateThread(nullptr, 0, mouse_thread, ready, 0, nullptr) : nullptr;
-	if (thread == nullptr || WaitForSingleObject(ready, 2000) != WAIT_OBJECT_0 || g_mouse_window == nullptr)
+	g_mouse_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	const HANDLE thread = g_mouse_ready != nullptr ? CreateThread(nullptr, 0, mouse_thread, nullptr, 0, nullptr) : nullptr;
+	if (thread == nullptr)
 	{
-		say("Universal Frame Warp: no window for the mouse; the warp stays off");
+		say("Universal Frame Warp: no thread for the mouse; the warp stays off");
+		if (g_mouse_ready != nullptr)
+			SetEvent(g_mouse_ready);
 		return;
 	}
 	CloseHandle(thread);
-	CloseHandle(ready);
+}
+
+// The mouse's thread, once its window exists: a registration the game made before then is taken over now.
+static void take_over_registration()
+{
 	UINT count = 0;
 	GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE));
 	RAWINPUTDEVICE devices[64];
@@ -550,12 +569,17 @@ static void start_mouse()
 		return;
 	}
 	for (UINT i = 0; i < count; i++)
+	{
+		if (devices[i].hwndTarget == g_mouse_window)
+			return; // (taken over already, as the game registered)
 		if (ours_instead(devices[i]) && g_real_register(&devices[i], 1, sizeof(RAWINPUTDEVICE)))
 		{
 			g_taken.store(true);
 			say("Universal Frame Warp: the game had registered for the mouse's raw input; it arrives at the add-on first now");
 			return;
 		}
+	}
+	say("Universal Frame Warp: the game has not registered for the mouse's raw input yet; it is taken over when it does");
 }
 
 // --- Each frame ----------------------------------------------------------------------------------------------------

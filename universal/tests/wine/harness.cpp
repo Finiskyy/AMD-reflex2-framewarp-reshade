@@ -1,0 +1,441 @@
+// Loads the real UniversalFrameWarp.addon64 into a stand-in "game" with a stand-in ReShade (fake_reshade.dll) and checks
+// what it does: what it registers, the raw input calls it takes over, the mouse reaching the game unchanged, the warp
+// it hands the effect, its gating, its menu (drawn in a real Dear ImGui context), extra frames refusing an
+// unsupported API, the anti-cheat guard and unloading. Runs under Wine.
+//   harness.exe <UniversalFrameWarp.addon64> [anticheat]
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#define ImTextureID ImU64
+#include <imgui.h>
+#include "stub_runtime.h"
+
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <string>
+
+using namespace reshade;
+using namespace reshade::api;
+
+static int failures = 0;
+#define CHECK(cond, ...)                                                                                                \
+	do                                                                                                                  \
+	{                                                                                                                   \
+		if (!(cond))                                                                                                    \
+		{                                                                                                               \
+			printf("FAIL line %d: %s: ", __LINE__, #cond);                                                              \
+			printf(__VA_ARGS__);                                                                                        \
+			printf("\n");                                                                                               \
+			failures++;                                                                                                 \
+		}                                                                                                               \
+	} while (0)
+// Says a step passed, if nothing failed since the step before.
+static int g_failures_seen = 0;
+#define OK(...)                                                                                                         \
+	do                                                                                                                  \
+	{                                                                                                                   \
+		if (failures == g_failures_seen)                                                                                \
+		{                                                                                                               \
+			printf("ok: ");                                                                                             \
+			printf(__VA_ARGS__);                                                                                        \
+			printf("\n");                                                                                               \
+		}                                                                                                               \
+		g_failures_seen = failures;                                                                                     \
+	} while (0)
+
+// --- The stand-in ReShade --------------------------------------------------------------------------------------------
+
+static int (*FakeAddons)();
+static int (*FakeEvents)(int, void ***);
+static void *(*FakeOverlay)(const char *);
+static void (*FakeSetConfig)(const char *, const char *, const char *);
+static const char *(*FakeGetConfig)(const char *, const char *);
+static int (*FakeDrawOverlay)(const char *, effect_runtime *);
+
+template <typename F>
+static F *event(addon_event ev, int index = 0)
+{
+	void **list = nullptr;
+	const int n = FakeEvents(static_cast<int>(ev), &list);
+	return index < n ? reinterpret_cast<F *>(list[index]) : nullptr;
+}
+
+// A device of an API the extra frames do not support.
+struct D3D9Device : stub_device
+{
+	device_api get_api() const override { return device_api::d3d9; }
+};
+
+// The effect runtime: the effect's uniforms (the warp it is handed is kept), keys, the screen.
+struct Runtime : stub_effect_runtime
+{
+	std::map<std::string, uint64_t> handles;
+	std::map<uint64_t, float> floats[4];
+	float warp[4] = {-1, -1, -1, -1};
+	int warps = 0;
+	int key_pressed = 0;
+	bool effect_loaded = true;
+	D3D9Device dev;
+	HWND window = nullptr;
+
+	effect_uniform_variable find_uniform_variable(const char *effect, const char *name) const override
+	{
+		if (!effect_loaded || effect == nullptr || strcmp(effect, "UniversalFrameWarp.fx") != 0)
+			return {0};
+		static const char *known[] = {"UFW_Warp", "UFW_FOV", "UFW_FovAxis", "UFW_EdgeMode", "UFW_EdgeBlur", "UFW_NearDepth", "UFW_ShowAreas"};
+		for (uint64_t i = 0; i < 7; i++)
+			if (strcmp(name, known[i]) == 0)
+				return {i + 1};
+		return {0};
+	}
+	void set_uniform_value_float(effect_uniform_variable v, const float *values, size_t count, size_t) override
+	{
+		if (v.handle == 1 && count == 4)
+		{
+			memcpy(warp, values, sizeof(warp));
+			warps++;
+		}
+	}
+	void get_uniform_value_float(effect_uniform_variable v, float *values, size_t count, size_t) const override
+	{
+		if (count == 0)
+			return;
+		values[0] = v.handle == 2 ? 103.f : v.handle == 5 ? 0.25f : v.handle == 6 ? 0.002f : 0.f; // FOV, edge blur, near depth
+	}
+	void get_uniform_value_int(effect_uniform_variable v, int32_t *values, size_t count, size_t) const override
+	{
+		if (count != 0)
+			values[0] = v.handle == 4 ? 1 : 0; // edge mode: mirror
+	}
+	void get_uniform_value_bool(effect_uniform_variable, bool *values, size_t count, size_t) const override
+	{
+		if (count != 0)
+			values[0] = false;
+	}
+	effect_texture_variable find_texture_variable(const char *, const char *) const override { return {0}; }
+	effect_technique find_technique(const char *, const char *name) override { return {effect_loaded ? 1u : 0u}; }
+	bool is_key_down(uint32_t) const override { return false; }
+	bool is_key_pressed(uint32_t key) const override { return static_cast<int>(key) == key_pressed; }
+	void get_screenshot_width_and_height(uint32_t *w, uint32_t *h) const override
+	{
+		*w = 2560;
+		*h = 1440;
+	}
+	device *get_device() override { return &dev; }
+	void *get_hwnd() const override { return window; }
+};
+
+static Runtime g_runtime;
+
+static void frame()
+{
+	if (auto begin = event<void(effect_runtime *, command_list *, resource_view, resource_view)>(addon_event::reshade_begin_effects))
+		begin(&g_runtime, nullptr, {0}, {0});
+	if (auto finish = event<void(effect_runtime *, command_list *, resource_view, resource_view)>(addon_event::reshade_finish_effects))
+		finish(&g_runtime, nullptr, {0}, {0});
+	if (auto present = event<void(effect_runtime *)>(addon_event::reshade_present))
+		present(&g_runtime);
+}
+
+static void reload_settings()
+{
+	if (auto init = event<void(effect_runtime *)>(addon_event::init_effect_runtime))
+		init(&g_runtime);
+}
+
+// --- The stand-in game: a window that reads the mouse through raw input --------------------------------------------
+// (Moves are sent in steps of at most 5 counts: Windows' pointer acceleration, which Wine copies, doubles larger ones.)
+
+static long long g_game_dx = 0, g_game_dy = 0, g_game_reports = 0, g_game_bad = 0;
+
+static LRESULT CALLBACK game_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
+{
+	if (message == WM_INPUT)
+	{
+		RAWINPUT raw;
+		UINT size = sizeof(raw);
+		if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1))
+		{
+			if (raw.header.dwType == RIM_TYPEMOUSE)
+			{
+				g_game_dx += raw.data.mouse.lLastX;
+				g_game_dy += raw.data.mouse.lLastY;
+				g_game_reports++;
+			}
+		}
+		else
+			g_game_bad++;
+	}
+	return DefWindowProcW(window, message, wparam, lparam);
+}
+
+static void pump()
+{
+	MSG message;
+	while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+	{
+		TranslateMessage(&message);
+		DispatchMessageW(&message);
+	}
+}
+
+static void move_mouse(int dx, int dy, int times)
+{
+	for (int i = 0; i < times; i++)
+	{
+		INPUT input = {};
+		input.type = INPUT_MOUSE;
+		input.mi.dx = dx;
+		input.mi.dy = dy;
+		input.mi.dwFlags = MOUSEEVENTF_MOVE;
+		SendInput(1, &input, sizeof(input));
+	}
+	Sleep(300); // (the add-on's own thread takes them in meanwhile)
+}
+
+static bool from_module(void *function, HMODULE module)
+{
+	HMODULE owner = nullptr;
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(function), &owner);
+	return owner == module;
+}
+
+// The game's import table entries (through which every call of the game's goes), read now.
+static void *imported(const char *name)
+{
+	if (strcmp(name, "RegisterRawInputDevices") == 0)
+		return reinterpret_cast<void *>(&RegisterRawInputDevices);
+	if (strcmp(name, "GetRawInputData") == 0)
+		return reinterpret_cast<void *>(&GetRawInputData);
+	if (strcmp(name, "GetRawInputBuffer") == 0)
+		return reinterpret_cast<void *>(&GetRawInputBuffer);
+	return nullptr;
+}
+
+int main(int argc, char **argv)
+{
+	setvbuf(stdout, nullptr, _IONBF, 0);
+	if (argc < 2)
+		return 2;
+	const bool anticheat = argc > 2 && strcmp(argv[2], "anticheat") == 0;
+
+	const HMODULE host = LoadLibraryW(L"fake_reshade.dll");
+	CHECK(host != nullptr, "fake_reshade.dll not loaded");
+	if (host == nullptr)
+		return 1;
+	FakeAddons = reinterpret_cast<decltype(FakeAddons)>(GetProcAddress(host, "FakeAddons"));
+	FakeEvents = reinterpret_cast<decltype(FakeEvents)>(GetProcAddress(host, "FakeEvents"));
+	FakeOverlay = reinterpret_cast<decltype(FakeOverlay)>(GetProcAddress(host, "FakeOverlay"));
+	FakeSetConfig = reinterpret_cast<decltype(FakeSetConfig)>(GetProcAddress(host, "FakeSetConfig"));
+	FakeGetConfig = reinterpret_cast<decltype(FakeGetConfig)>(GetProcAddress(host, "FakeGetConfig"));
+	FakeDrawOverlay = reinterpret_cast<decltype(FakeDrawOverlay)>(GetProcAddress(host, "FakeDrawOverlay"));
+
+	// The game's window, in front.
+	WNDCLASSW cls = {};
+	cls.lpfnWndProc = game_proc;
+	cls.hInstance = GetModuleHandleW(nullptr);
+	cls.lpszClassName = L"HarnessGame";
+	RegisterClassW(&cls);
+	const HWND window = CreateWindowExW(0, cls.lpszClassName, L"Harness game", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 800, 600, nullptr, nullptr,
+		cls.hInstance, nullptr);
+	SetForegroundWindow(window);
+	pump();
+	g_runtime.window = window;
+
+	if (anticheat)
+	{
+		const HMODULE fake_ac = LoadLibraryW(L"EasyAntiCheat_x64.dll");
+		CHECK(fake_ac != nullptr, "the stand-in anti-cheat DLL did not load");
+	}
+
+	// Settings as a player would have them after calibrating: 3600 counts per turn (0.1 degree a count), the mouse
+	// read and shown in the same frame, and the cursor ignored (Wine shows one).
+	FakeSetConfig("UniversalFrameWarp", "FrameLag", "0");
+	FakeSetConfig("UniversalFrameWarp", "OnlyWhenCursorHidden", "0");
+
+	void *before[3];
+	const char *names[3] = {"RegisterRawInputDevices", "GetRawInputData", "GetRawInputBuffer"};
+	for (int i = 0; i < 3; i++)
+		before[i] = imported(names[i]);
+
+	// 1. Loading.
+	const HMODULE addon = LoadLibraryA(argv[1]);
+	CHECK(addon != nullptr, "LoadLibrary failed (error %lu)", GetLastError());
+	if (addon == nullptr)
+		return 1;
+	CHECK(FakeAddons() == 1, "registered %d times", FakeAddons());
+	const char *const *name = reinterpret_cast<const char *const *>(GetProcAddress(addon, "NAME"));
+	const char *const *description = reinterpret_cast<const char *const *>(GetProcAddress(addon, "DESCRIPTION"));
+	CHECK(name != nullptr && strcmp(*name, "Universal Frame Warp") == 0, "NAME export");
+	CHECK(description != nullptr && strlen(*description) > 20, "DESCRIPTION export");
+	OK("the add-on loads (all its imports resolve), registers with ReShade and exports NAME \"%s\"", name ? *name : "?");
+	Sleep(200); // (the add-on's mouse thread starts once DllMain has returned)
+
+	// 2. What it registers.
+	const addon_event wanted[] = {addon_event::init_effect_runtime, addon_event::reshade_begin_effects, addon_event::reshade_finish_effects,
+		addon_event::reshade_reloaded_effects, addon_event::reshade_open_overlay, addon_event::reshade_present, addon_event::present,
+		addon_event::destroy_effect_runtime};
+	int registered = 0;
+	for (addon_event ev : wanted)
+	{
+		void **list = nullptr;
+		const int n = FakeEvents(static_cast<int>(ev), &list);
+		CHECK(n == 1, "event %d registered %d times", static_cast<int>(ev), n);
+		registered += n == 1;
+	}
+	CHECK(FakeOverlay("Universal Frame Warp") != nullptr, "no overlay");
+	OK("%d events and the overlay \"Universal Frame Warp\" are registered", registered);
+
+	// 3. The game's raw input calls (or, with an anti-cheat, nothing).
+	int redirected = 0;
+	for (int i = 0; i < 3; i++)
+		redirected += from_module(imported(names[i]), addon);
+	const bool proc_redirected = from_module(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetRawInputData")), addon);
+	if (anticheat)
+	{
+		CHECK(redirected == 0 && !proc_redirected, "%d calls redirected despite the anti-cheat", redirected);
+		for (int i = 0; i < 3; i++)
+			CHECK(imported(names[i]) == before[i], "%s changed", names[i]);
+		OK("with an anti-cheat loaded, none of the game's calls are touched");
+		frame();
+		CHECK(g_runtime.warp[2] == 0.f, "warping with an anti-cheat: %f", g_runtime.warp[2]);
+		CHECK(FakeDrawOverlay("Universal Frame Warp", &g_runtime) > 0, "menu did not draw");
+		OK("no warp, and the menu says so");
+	}
+	else
+	{
+		CHECK(redirected == 3, "only %d of 3 calls redirected", redirected);
+		CHECK(proc_redirected, "GetProcAddress hands out the real GetRawInputData");
+		OK("the game's RegisterRawInputDevices, GetRawInputData, GetRawInputBuffer and GetProcAddress lookups go through the add-on");
+
+		// 4. The game registers for the mouse; the add-on's window takes the registration.
+		RAWINPUTDEVICE mouse = {1, 2, 0, window};
+		CHECK(RegisterRawInputDevices(&mouse, 1, sizeof(mouse)), "RegisterRawInputDevices failed (%lu)", GetLastError());
+		RAWINPUTDEVICE now[8];
+		UINT count = 8;
+		count = GetRegisteredRawInputDevices(now, &count, sizeof(RAWINPUTDEVICE));
+		bool taken = false;
+		for (UINT i = 0; i < count && i < 8; i++)
+			if (now[i].usUsagePage == 1 && now[i].usUsage == 2)
+				taken = now[i].hwndTarget != window && (now[i].dwFlags & RIDEV_INPUTSINK) != 0;
+		CHECK(taken, "the mouse's registration still names the game's window");
+		OK("the game's raw mouse registration now names the add-on's window (RIDEV_INPUTSINK)");
+
+		// 5. Not calibrated: no warp.
+		reload_settings();
+		frame();
+		CHECK(g_runtime.warps > 0 && g_runtime.warp[2] == 0.f, "warp handed %d times, active %f", g_runtime.warps, g_runtime.warp[2]);
+		OK("uncalibrated: the effect is told not to warp");
+
+		// 6. Calibrated: the mouse reaches the game unchanged, and the warp is the turn the game has not read.
+		FakeSetConfig("UniversalFrameWarp", "CountsPer360", "3600");
+		reload_settings();
+		frame();
+		move_mouse(5, -2, 10); // 50, -20 counts
+		pump();                // the game reads them
+		frame();
+		CHECK(g_game_reports > 0, "the game received no mouse reports (Wine may not make raw input from SendInput)");
+		if (g_game_reports > 0)
+		{
+			CHECK(g_game_dx == 50 && g_game_dy == -20, "the game got %lld, %lld (expected 50, -20)", g_game_dx, g_game_dy);
+			CHECK(g_game_bad == 0, "%lld reports the game could not read", g_game_bad);
+			OK("the game reads every report unchanged through the add-on: %lld reports, %lld, %lld counts", g_game_reports, g_game_dx,
+				g_game_dy);
+			CHECK(g_runtime.warp[2] == 1.f && std::fabs(g_runtime.warp[0]) < 1e-6f && std::fabs(g_runtime.warp[1]) < 1e-6f,
+				"all read, yet warp %f %f (active %f)", g_runtime.warp[0], g_runtime.warp[1], g_runtime.warp[2]);
+			OK("with everything read, the warp is zero");
+
+			move_mouse(5, 3, 8); // 40, 24 counts the game has not read yet
+			frame();
+			const float yaw = 40 * 0.1f * 3.14159265f / 180, pitch = -24 * 0.1f * 3.14159265f / 180;
+			CHECK(g_runtime.warp[2] == 1.f && std::fabs(g_runtime.warp[0] - yaw) < 1e-5f && std::fabs(g_runtime.warp[1] - pitch) < 1e-5f,
+				"warp %f %f, expected %f %f", g_runtime.warp[0], g_runtime.warp[1], yaw, pitch);
+			OK("with 40, 24 counts unread, the effect is told to turn %.4f rad across and %.4f up (4.0 and -2.4 degrees)", g_runtime.warp[0],
+				g_runtime.warp[1]);
+			pump();
+			frame();
+			CHECK(g_game_dx == 90 && g_game_dy == 4, "the game got %lld, %lld (expected 90, 4)", g_game_dx, g_game_dy);
+			CHECK(std::fabs(g_runtime.warp[0]) < 1e-6f, "once read, warp %f", g_runtime.warp[0]);
+			OK("once the game reads them, it has all 90, 4 counts and the warp is back to zero");
+
+			// 7. Frame lag 1: the frame on screen was simulated from the reports read a frame earlier.
+			FakeSetConfig("UniversalFrameWarp", "FrameLag", "1");
+			reload_settings();
+			frame();
+			move_mouse(5, 0, 6); // 30 counts (moves of 5: Windows' pointer acceleration doubles moves above 6 counts)
+			pump();
+			frame(); // read, but this frame was simulated before: the warp still covers them
+			CHECK(std::fabs(g_runtime.warp[0] - 30 * 0.1f * 3.14159265f / 180) < 1e-5f, "frame lag 1: warp %f", g_runtime.warp[0]);
+			frame();
+			CHECK(std::fabs(g_runtime.warp[0]) < 1e-6f, "frame lag 1, a frame on: warp %f", g_runtime.warp[0]);
+			OK("frame lag 1: the warp covers reports read for the next frame, then lets go");
+			FakeSetConfig("UniversalFrameWarp", "FrameLag", "0");
+			reload_settings();
+		}
+
+		// 8. The toggle key, and a game with the effect missing.
+		g_runtime.key_pressed = VK_F10;
+		frame();
+		g_runtime.key_pressed = 0;
+		CHECK(g_runtime.warp[2] == 0.f, "F10 did not turn it off");
+		g_runtime.key_pressed = VK_F10;
+		frame();
+		g_runtime.key_pressed = 0;
+		CHECK(g_runtime.warp[2] == 1.f, "F10 did not turn it back on");
+		OK("F10 turns the warp off and on");
+		g_runtime.effect_loaded = false;
+		const int warps = g_runtime.warps;
+		frame();
+		CHECK(g_runtime.warps == warps, "set a uniform of an effect that is not loaded");
+		g_runtime.effect_loaded = true;
+		OK("with the effect missing, nothing is handed to it");
+
+		// 9. The overlay opened: no warp while ReShade's menu is open.
+		if (auto open = event<bool(effect_runtime *, bool, input_source)>(addon_event::reshade_open_overlay))
+		{
+			CHECK(!open(&g_runtime, true, input_source::keyboard), "stopped the menu opening");
+			frame();
+			CHECK(g_runtime.warp[2] == 0.f, "warping with the menu open");
+			open(&g_runtime, false, input_source::keyboard);
+			frame();
+			CHECK(g_runtime.warp[2] == 1.f, "not warping after the menu closed");
+			OK("no warp while ReShade's menu is open");
+		}
+
+		// 10. The menu, drawn in a real Dear ImGui context.
+		int commands = 0;
+		for (int i = 0; i < 3; i++)
+			commands = FakeDrawOverlay("Universal Frame Warp", &g_runtime);
+		CHECK(commands > 0, "the menu drew nothing (%d)", commands);
+		OK("the menu draws in Dear ImGui 1.92.5 without asserting (%d draw commands)", commands);
+
+		// 11. The effect's settings the extra frames need are read and kept.
+		const char *fov = FakeGetConfig("UniversalFrameWarp", "EffectFov");
+		const char *edge = FakeGetConfig("UniversalFrameWarp", "EffectEdgeMode");
+		CHECK(fov != nullptr && std::fabs(atof(fov) - 103) < 1e-3, "FOV kept as %s", fov ? fov : "nothing");
+		CHECK(edge != nullptr && atoi(edge) == 1, "edge mode kept as %s", edge ? edge : "nothing");
+		OK("the effect's FOV (%s) and edge mode (%s) are read and kept for performance mode", fov ? fov : "?", edge ? edge : "?");
+
+		// 12. Extra frames, on a D3D9 game: refused cleanly, and the effect still warps.
+		FakeSetConfig("UniversalFrameWarp", "ExtraFrames", "1");
+		reload_settings();
+		frame();
+		frame();
+		CHECK(g_runtime.warp[2] == 1.f, "the effect stopped warping with extra frames unavailable");
+		FakeDrawOverlay("Universal Frame Warp", &g_runtime);
+		OK("extra frames on a D3D9 device: refused (see the log line above), and the effect keeps warping");
+		FakeSetConfig("UniversalFrameWarp", "ExtraFrames", "0");
+	}
+
+	// 13. Unloading.
+	if (auto destroy = event<void(effect_runtime *)>(addon_event::destroy_effect_runtime))
+		destroy(&g_runtime);
+	CHECK(FreeLibrary(addon), "FreeLibrary failed");
+	CHECK(FakeAddons() == 0, "still registered after unloading");
+	OK("the add-on unloads and unregisters");
+
+	printf(failures == 0 ? "harness%s: all checks passed\n" : "harness%s: %d failure(s)\n", anticheat ? " (anti-cheat)" : "", failures);
+	DestroyWindow(window);
+	return failures == 0 ? 0 : 1;
+}

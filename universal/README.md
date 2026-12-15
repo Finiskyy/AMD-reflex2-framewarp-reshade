@@ -107,6 +107,16 @@ universal/build.sh
 
 Output: `universal/build/UniversalFrameWarp.addon64`.
 
+### Testing under Wine
+
+After `build.sh`, `universal/tests/wine/run.sh` runs the Windows build under Wine with a software GPU (needs `wine64` and `Xvfb`):
+
+1. **Extra frames shader:** compiled with D3DCompile and run on D3D11. Every output pixel is checked against the projection the core tests check, for seven turns (world-up yaw included), all edge modes, HUD still areas, near pixels and the off state.
+2. **The effect:** the HLSL that ReShade's code generator emits for D3D11 is compiled with D3DCompile (5 variants, 3 shaders each). `for_wine.py` first rewrites three things Wine's compiler can't handle, without changing their meaning.
+3. **The add-on itself:** `UniversalFrameWarp.addon64` is loaded into a stand-in game window, with `fake_reshade.dll` standing in for ReShade. The harness checks registration, the raw input takeover, and that the game receives injected mouse movement unchanged. It also checks the exact warp handed to the effect, frame lag, F10, the ReShade menu pause, the add-on's own menu drawn in a real Dear ImGui context, extra frames refusing a D3D9 device, and unloading. A second run loads a stand-in `EasyAntiCheat_x64.dll` first and checks that nothing is hooked.
+
+Not covered under Wine: the extra frames layer's shared textures, fences and presentation (Wine's D3D11 doesn't implement shared fences), and games that read the mouse with `GetRawInputBuffer`.
+
 ## Roadmap
 
 1. Test in games across engines (Unreal, Unity, id Tech, Source, custom engines) and record working **Frame lag** and FOV values for each.

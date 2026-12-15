@@ -514,8 +514,7 @@ void vs(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEX
 
 float3 rot(float3 v, float3 k, float a)
 {
-	float s, c;
-	sincos(a, s, c);
+	const float s = sin(a), c = cos(a); // (not sincos: some compilers, Wine's among them, lack it)
 	return v * c + cross(k, v) * s + k * dot(k, v) * (1 - c);
 }
 
