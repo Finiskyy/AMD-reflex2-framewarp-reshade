@@ -37,6 +37,7 @@ struct Options
 	bool wanted = false;  // the menu's switch
 	int fps = 0;          // 0: the display's refresh rate (vsync); otherwise this many a second
 	bool active = false;  // the warp would run now (calibrated, in front, no cursor, no menu)
+	const char *off_why = "not ticked"; // (a string that lives on) when not wanted: why
 };
 
 void set_aim(AimFn aim);

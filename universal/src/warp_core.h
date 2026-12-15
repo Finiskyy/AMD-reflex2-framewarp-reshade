@@ -242,6 +242,7 @@ struct Warp
 	double yaw = 0, pitch = 0;
 	int64_t dx = 0, dy = 0; // the counts it came from
 	bool valid = false;
+	bool limited = false; // cut down to the largest warp
 };
 
 inline double radians_per_count(const Settings &s)
@@ -278,9 +279,10 @@ Warp compute_warp(const Timeline<N> &mouse, uint64_t rendered_report, uint64_t n
 	w.dy = to.sum_y - from.sum_y;
 	const double most = s.max_deg * PI / 180;
 	auto clamp = [most](double v) { return v > most ? most : v < -most ? -most : v; };
-	w.yaw = clamp(dx * k);
-	// Mouse y grows towards the player, which looks down.
-	w.pitch = clamp(-dy * k * s.pitch_scale * (s.invert_y ? -1 : 1));
+	const double yaw = dx * k, pitch = -dy * k * s.pitch_scale * (s.invert_y ? -1 : 1); // (mouse y grows towards the player: down)
+	w.yaw = clamp(yaw);
+	w.pitch = clamp(pitch);
+	w.limited = w.yaw != yaw || w.pitch != pitch;
 	w.valid = true;
 	return w;
 }

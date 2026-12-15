@@ -383,7 +383,7 @@ void on_finish_effects(effect_runtime *runtime, command_list *cmd, resource_view
 	if (!options.wanted)
 	{
 		if (!g_game.unsupported)
-			set_status("off");
+			set_status("off: %s", options.off_why != nullptr ? options.off_why : "?");
 		return;
 	}
 	if (!first_look(runtime))
@@ -594,6 +594,8 @@ float3 source(float2 uv)
 float3 fetch(float2 uv) { return color.SampleLevel(smooth, uv, 0).rgb; }
 float2 info(float2 uv) { return misc.z > 0 ? aux.SampleLevel(exact, uv, 0).rg : float2(1, 0); }
 bool near_at(float2 uv) { return misc.x > 0 && info(uv).r < misc.x; }
+// Kept where it is (the weapon, the HUD): not to be taken for the world when warping.
+bool blocked(float2 uv) { return near_at(uv) || (misc.z > 0 && all(uv >= 0) && all(uv <= 1) && info(uv).g >= 0.5); }
 
 float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
@@ -607,13 +609,13 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 
 	const float3 found = source(uv);
 	float2 from = found.xy;
-	if (misc.x > 0 && near_at(from))
+	if (blocked(from))
 	{
 		uint w, h;
 		color.GetDimensions(w, h);
 		const float2 step = (from - uv) * 0.5 + sign(from - uv) * float2(4.0 / w, 4.0 / h);
 		[loop]
-		for (int i = 1; i <= 8 && near_at(from); i++)
+		for (int i = 1; i <= 12 && blocked(from); i++)
 			from += step * i * 0.25;
 	}
 
@@ -1050,11 +1052,18 @@ static DWORD WINAPI presenter(void *)
 					g_busy[i].store(false);
 		}
 
+		if (!shared.options.wanted)
+		{
+			g_ready.store(false);
+			hide(layer);
+			if (!layer.failed)
+				set_status("off: %s", shared.options.off_why != nullptr ? shared.options.off_why : "?");
+			Sleep(20);
+			continue;
+		}
 		const char *why = nullptr;
 		bool waiting = false; // (only for a frame: still ready)
-		if (!shared.options.wanted)
-			why = "off";
-		else if (layer.failed || layer.color[0] == nullptr)
+		if (layer.failed || layer.color[0] == nullptr)
 		{
 			why = layer.failed ? nullptr : "waiting for the game's frames";
 			waiting = !layer.failed;
@@ -1076,7 +1085,7 @@ static DWORD WINAPI presenter(void *)
 			hide(layer);
 			if (why != nullptr)
 				set_status("%s", why);
-			Sleep(shared.options.wanted ? 2 : 20);
+			Sleep(2);
 			continue;
 		}
 

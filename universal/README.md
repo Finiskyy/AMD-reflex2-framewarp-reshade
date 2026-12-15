@@ -69,6 +69,8 @@ Press **F10** to compare the warp on and off. The add-on pauses itself while the
 
 ReShade only sees the finished picture, with the HUD and menus already drawn into it, so a plain warp moves them too. The effect tells them apart from the world by watching the picture while the mouse turns the camera. Then nearly every pixel of the world changes from one frame to the next, so detailed pixels that stay the same are drawn over the world: the HUD. Those are kept still (**Find the HUD by itself**). When most of the picture stays the same while the mouse moves, the camera isn't following the mouse: a menu, a map, an inventory screen or a cutscene. Then nothing is warped until the picture turns with the mouse again (**Hold off in menus and cutscenes**). Both work with warped extra frames too.
 
+The warped picture still has the HUD drawn into it, in its old place. So where a pixel would be fetched from HUD (or the first-person weapon), the warp looks further along for the world behind it. Otherwise a second, moved copy of the HUD would show beside the one kept still. The HUD found is also widened by 3 pixels, to take in its soft edges and the plain parts inside it.
+
 To see it, turn on **Show uncovered edges (red) and still areas (green)** and turn the camera for a moment: the HUD turns green, and in a menu the whole screen does. HUD that changes all the time, or that is see-through over a moving world, may not be found; mark it with a **Still area** instead.
 
 ## The game's own frame generation

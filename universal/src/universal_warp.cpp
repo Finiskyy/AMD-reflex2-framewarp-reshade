@@ -641,7 +641,7 @@ static uint64_t g_rendered = 0;
 // menu open, the warp pauses).
 struct Recent
 {
-	int frames = 0, warped = 0;
+	int frames = 0, warped = 0, limited = 0;
 	double most_deg = 0;
 	const char *why = "";
 };
@@ -702,6 +702,7 @@ static void count_frame(uint64_t now)
 	if (g_last_active && deg > 0.005)
 	{
 		r.warped++;
+		r.limited += g_last_warp.limited;
 		r.most_deg = std::max(r.most_deg, deg);
 	}
 	r.why = g_why_off;
@@ -931,6 +932,12 @@ static void on_finish_effects(effect_runtime *runtime, command_list *cmd, resour
 	extra::Options options;
 	// (Not with the game's own frame generation, nor while zoomed out or test-turned: those are for the game's frames.)
 	options.wanted = c.extra && g_anticheat.empty() && g_fg_factor == 1 && c.zoom <= 0 && c.test_deg == 0;
+	options.off_why = !c.extra ? "not ticked"
+		: !g_anticheat.empty() ? "an anti-cheat was found"
+		: g_fg_factor != 1     ? "the game's own frame generation is on (or was detected): turn it off, or set The game's frame generation to The game has none"
+		: c.zoom > 0           ? "zoom out is on"
+		: c.test_deg != 0      ? "the test turn is on"
+		                       : "";
 	options.fps = c.extra_fps;
 	options.active = g_warp_allowed;
 	resource aux = {};
@@ -1026,6 +1033,9 @@ static void draw_overlay(effect_runtime *runtime)
 		else if (r.warped > 0)
 			ImGui::TextColored(ImVec4(0.4f, 1, 0.4f, 1), "Working: warped %d of %d frames in the last second before this menu opened (up to %.2f deg)",
 				r.warped, r.frames, r.most_deg);
+		if (r.limited > 0)
+			ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "%d of those were cut down to the largest warp (%.0f deg): raise it in Mouse below, or the turn\n"
+			                   "you see lags behind the mouse by what was cut", r.limited, config().warp.max_deg);
 		else if (r.why[0] == 0)
 			ImGui::TextColored(ImVec4(0.4f, 1, 0.4f, 1), "Ready: nothing to warp in the last second before this menu opened (the mouse was still)");
 		else

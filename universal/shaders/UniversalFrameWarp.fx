@@ -120,6 +120,12 @@ texture UFW_HudATex { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = R8;
 sampler UFW_HudA { Texture = UFW_HudATex; MinFilter = POINT; MagFilter = POINT; };
 texture UFW_HudBTex { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = R8; };
 sampler UFW_HudB { Texture = UFW_HudBTex; MinFilter = POINT; MagFilter = POINT; };
+// The HUD found, grown by a few pixels (across, then down) to take in its soft edges and the plain parts inside it.
+texture UFW_HudXTex { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = R8; };
+sampler UFW_HudX { Texture = UFW_HudXTex; MinFilter = POINT; MagFilter = POINT; };
+texture UFW_HudGrownTex { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = R8; };
+sampler UFW_HudGrown { Texture = UFW_HudGrownTex; MinFilter = POINT; MagFilter = POINT; };
+#define UFW_GROW 3
 #define UFW_BLOCKS_X 32
 #define UFW_BLOCKS_Y 18
 texture UFW_BlocksTex { Width = UFW_BLOCKS_X; Height = UFW_BLOCKS_Y; Format = RG16F; };
@@ -169,6 +175,7 @@ float ufw_in_rect(float2 uv, float4 r)
 		return 0.0;
 	return (uv.x >= r.x && uv.x <= r.z && uv.y >= r.y && uv.y <= r.w) ? 1.0 : 0.0;
 }
+
 
 float3 ufw_fetch(float2 uv)
 {
@@ -271,17 +278,28 @@ float4 PS_UniversalFrameWarpSave(float4 pos : SV_Position, float2 uv : TEXCOORD)
 	return float4(tex2Dlod(UFW_Color, float4(uv, 0, 0)).rgb, 1.0);
 }
 
-// How sure this pixel is HUD: the most of its neighbours' (to take in the HUD's soft edges).
-float ufw_hud_found(float2 uv)
+float PS_UniversalFrameWarpGrowX(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
-	const float2 px = BUFFER_PIXEL_SIZE * 1.5;
 	float hud = 0.0;
 	[unroll]
-	for (int y = -1; y <= 1; y++)
-		[unroll]
-		for (int x = -1; x <= 1; x++)
-			hud = max(hud, tex2Dlod(UFW_HudB, float4(uv + float2(x, y) * px, 0, 0)).r);
-	return hud >= 0.75 ? 1.0 : 0.0;
+	for (int x = -UFW_GROW; x <= UFW_GROW; x++)
+		hud = max(hud, tex2Dlod(UFW_HudB, float4(uv + float2(x * BUFFER_RCP_WIDTH, 0), 0, 0)).r);
+	return hud;
+}
+
+float PS_UniversalFrameWarpGrowY(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+{
+	float hud = 0.0;
+	[unroll]
+	for (int y = -UFW_GROW; y <= UFW_GROW; y++)
+		hud = max(hud, tex2Dlod(UFW_HudX, float4(uv + float2(0, y * BUFFER_RCP_HEIGHT), 0, 0)).r);
+	return hud;
+}
+
+// Whether this pixel is HUD (or next to it).
+float ufw_hud_found(float2 uv)
+{
+	return tex2Dlod(UFW_HudGrown, float4(uv, 0, 0)).r >= 0.75 ? 1.0 : 0.0;
 }
 
 float ufw_menu()
@@ -315,6 +333,12 @@ float ufw_still(float2 uv)
 bool ufw_near(float2 uv)
 {
 	return UFW_NearDepth > 0.0 && ReShade::GetLinearizedDepth(uv) < UFW_NearDepth;
+}
+
+// Kept where it is (the weapon, the HUD): not to be taken for the world when warping.
+bool ufw_blocked(float2 uv)
+{
+	return ufw_near(uv) || (all(uv >= 0.0) && all(uv <= 1.0) && ufw_still(uv) >= 0.5);
 }
 
 float2 PS_UniversalFrameWarpAux(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
@@ -370,13 +394,13 @@ float4 PS_UniversalFrameWarp(float4 pos : SV_Position, float2 uv : TEXCOORD) : S
 	const float3 found = ufw_source(uv, yaw, pitch, UFW_Warp.w);
 	float2 from = found.xy;
 
-	// The first-person weapon was drawn where it is on screen: where the warp would drag it across, look further
-	// along for what lies behind it.
-	if (UFW_NearDepth > 0.0 && ufw_near(from))
+	// The first-person weapon and the HUD were drawn where they are on screen, and stay there: where the warp would
+	// drag them across (a second, moved copy), look further along for what lies behind them.
+	if (ufw_blocked(from))
 	{
 		const float2 step = (from - uv) * 0.5 + sign(from - uv) * BUFFER_PIXEL_SIZE * 4.0;
 		[loop]
-		for (int i = 1; i <= 8 && ufw_near(from); i++)
+		for (int i = 1; i <= 12 && ufw_blocked(from); i++)
 			from += step * i * 0.25;
 	}
 
@@ -433,6 +457,18 @@ technique UniversalFrameWarp <
 		VertexShader = PostProcessVS;
 		PixelShader = PS_UniversalFrameWarpHudCopy;
 		RenderTarget = UFW_HudATex;
+	}
+	pass GrowX
+	{
+		VertexShader = PostProcessVS;
+		PixelShader = PS_UniversalFrameWarpGrowX;
+		RenderTarget = UFW_HudXTex;
+	}
+	pass GrowY
+	{
+		VertexShader = PostProcessVS;
+		PixelShader = PS_UniversalFrameWarpGrowY;
+		RenderTarget = UFW_HudGrownTex;
 	}
 	pass Blocks
 	{

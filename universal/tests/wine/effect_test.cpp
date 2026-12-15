@@ -169,7 +169,7 @@ static std::string texture_of(const std::string &name)
 {
 	static const std::map<std::string, std::string> of = {{"__V__UFW_Prev_t", "UFW_PrevTex"}, {"__V__UFW_HudA_t", "UFW_HudATex"},
 		{"__V__UFW_HudB_t", "UFW_HudBTex"}, {"__V__UFW_Blocks_t", "UFW_BlocksTex"}, {"__V__UFW_MenuA_t", "UFW_MenuATex"},
-		{"__V__UFW_MenuB_t", "UFW_MenuBTex"}};
+		{"__V__UFW_MenuB_t", "UFW_MenuBTex"}, {"__V__UFW_HudX_t", "UFW_HudXTex"}, {"__V__UFW_HudGrown_t", "UFW_HudGrownTex"}};
 	const auto it = of.find(name);
 	return it != of.end() ? it->second : "";
 }
@@ -253,10 +253,16 @@ static std::vector<float> world(int shift, bool hud)
 		for (UINT x = 0; x < W; x++)
 		{
 			float *p = &f[(size_t(y) * W + x) * 4];
-			float v = grey(unsigned(int(x) + shift + 100000) / 8, y / 8, 1);
+			const float v = grey(unsigned(int(x) + shift + 100000) / 8, y / 8, 1);
+			p[0] = p[1] = p[2] = v; // (the world is grey)
 			if (hud && x >= HUD_X0 && x < HUD_X1 && y >= HUD_Y0 && y < HUD_Y1)
-				v = grey(x / 4, y / 4, 2);
-			p[0] = p[1] = p[2] = v;
+			{
+				// (The HUD is coloured, so that a copy of it anywhere else is easy to find.)
+				const float h = grey(x / 4, y / 4, 2);
+				p[0] = h;
+				p[1] = h * 0.4f;
+				p[2] = 0.1f;
+			}
 			p[3] = 1;
 		}
 	return f;
@@ -278,12 +284,15 @@ static void finding_hud_and_menus(Gpu &g, const std::string &source, double tan_
 	add_texture(g, c, "UFW_PrevTex", W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
 	add_texture(g, c, "UFW_HudATex", W, H, DXGI_FORMAT_R8_UNORM);
 	add_texture(g, c, "UFW_HudBTex", W, H, DXGI_FORMAT_R8_UNORM);
+	add_texture(g, c, "UFW_HudXTex", W, H, DXGI_FORMAT_R8_UNORM);
+	add_texture(g, c, "UFW_HudGrownTex", W, H, DXGI_FORMAT_R8_UNORM);
 	add_texture(g, c, "UFW_BlocksTex", 32, 18, DXGI_FORMAT_R16G16_FLOAT);
 	add_texture(g, c, "UFW_MenuATex", 1, 1, DXGI_FORMAT_R16_FLOAT);
 	add_texture(g, c, "UFW_MenuBTex", 1, 1, DXGI_FORMAT_R16_FLOAT);
 	add_texture(g, c, "UFW_AuxTex", W, H, DXGI_FORMAT_R16G16_FLOAT);
 	const std::pair<const char *, const char *> passes[] = {{"F__PS_UniversalFrameWarpHud", "UFW_HudBTex"},
-		{"F__PS_UniversalFrameWarpHudCopy", "UFW_HudATex"}, {"F__PS_UniversalFrameWarpBlocks", "UFW_BlocksTex"},
+		{"F__PS_UniversalFrameWarpHudCopy", "UFW_HudATex"}, {"F__PS_UniversalFrameWarpGrowX", "UFW_HudXTex"},
+		{"F__PS_UniversalFrameWarpGrowY", "UFW_HudGrownTex"}, {"F__PS_UniversalFrameWarpBlocks", "UFW_BlocksTex"},
 		{"F__PS_UniversalFrameWarpMenu", "UFW_MenuBTex"}, {"F__PS_UniversalFrameWarpMenuCopy", "UFW_MenuATex"},
 		{"F__PS_UniversalFrameWarpSave", "UFW_PrevTex"}, {"F__PS_UniversalFrameWarpAux", "UFW_AuxTex"}, {"F__PS_UniversalFrameWarp", nullptr}};
 	for (const auto &[entry, target] : passes)
@@ -322,6 +331,22 @@ static void finding_hud_and_menus(Gpu &g, const std::string &source, double tan_
 		out = run_chain(g, c, frame, u);
 	}
 	const double hud_moved = moved(frame, out, hx0, hx1, hy0, hy1), world_moved = moved(frame, out, 600, 1800, 100, 800);
+	// No second, moved copy of the HUD: the warp turns right, so a copy would land left of the box.
+	auto copies = [&](const std::vector<float> &o) {
+		int coloured = 0, all = 0;
+		for (UINT y = HUD_Y0; y < HUD_Y1; y += 2)
+			for (UINT x = 0; x < HUD_X0 - 2; x += 2)
+			{
+				all++;
+				const float *p = pixel(o, x, y);
+				coloured += std::fabs(p[0] - p[1]) > 0.05f;
+			}
+		return double(coloured) / all;
+	};
+	const double copy = copies(out);
+	CHECK(copy < 0.01, "turning with a HUD: a moved copy of the HUD shows beside it (%.1f%% of the strip left of it)", copy * 100);
+	if (copy < 0.01)
+		printf("ok: no second, moved copy of the HUD beside it (%.2f%% of the strip)\n", copy * 100);
 	CHECK(hud_moved < 0.02 && world_moved > 0.8, "turning with a HUD: %.0f%% of the HUD moved (want none), %.0f%% of the world (want most)",
 		hud_moved * 100, world_moved * 100);
 	if (hud_moved < 0.02 && world_moved > 0.8)
