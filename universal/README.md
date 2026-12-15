@@ -77,6 +77,9 @@ For lower latency overall, also turn on **AMD Anti-Lag** in Adrenalin. It's sepa
 
 ## If the game crashes
 
+Fixed in 0.1.3: ReShade unloads its add-ons when the game's last Direct3D device goes away, and loads them again for the next one. Many games make a throwaway device at startup, Cyberpunk 2077 among them. Earlier builds were unloaded from memory while the game still called into their hooks, so the game crashed. The add-on now stays in memory after its first load and only unregisters from ReShade in between. The Wine harness runs that unload and reload, at startup and mid-game.
+
+
 The add-on writes `UniversalFrameWarp-debug.txt` next to itself each time the game starts. The file lists each step the first time it happens: loading, the game's raw input calls, the first frame, the menu and extra frames. If the game crashes with the add-on's code involved, or the crash is unhandled, the file also gets the exception, the faulting address and the call chain, as `module+offset`. Send that file, the last lines of `ReShade.log` and the game's name.
 
 To narrow it down, set these in the `[UniversalFrameWarp]` section of `ReShade.ini`, one at a time:

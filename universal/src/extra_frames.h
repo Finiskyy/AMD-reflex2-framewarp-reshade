@@ -55,4 +55,7 @@ std::string status();
 float shown_fps();
 float game_fps();
 void stop();
+// Lets go of the game's device and ends the layer's thread, waiting for it (never under the loader lock: from
+// AddonUninit). The next frame with extra frames on starts it again.
+void shutdown();
 } // namespace extra

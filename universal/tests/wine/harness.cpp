@@ -263,6 +263,29 @@ static void *imported(const char *name)
 	return nullptr;
 }
 
+// ReShade's way of loading an add-on (addon_manager.cpp): LoadLibraryEx, then AddonInit if exported; and of
+// unloading it, when the game's last device goes away: AddonUninit, then FreeLibrary.
+static HMODULE load_like_reshade(const char *path)
+{
+	const HMODULE module = LoadLibraryExA(path, nullptr, 0);
+	if (module == nullptr)
+		return nullptr;
+	if (auto init = reinterpret_cast<bool (*)(HMODULE, HMODULE)>(GetProcAddress(module, "AddonInit")))
+		if (!init(module, GetModuleHandleW(L"fake_reshade.dll")))
+		{
+			FreeLibrary(module);
+			return nullptr;
+		}
+	return module;
+}
+
+static void unload_like_reshade(HMODULE module)
+{
+	if (auto uninit = reinterpret_cast<void (*)(HMODULE, HMODULE)>(GetProcAddress(module, "AddonUninit")))
+		uninit(module, GetModuleHandleW(L"fake_reshade.dll"));
+	FreeLibrary(module);
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, nullptr, _IONBF, 0);
@@ -328,12 +351,25 @@ int main(int argc, char **argv)
 	for (int i = 0; i < 3; i++)
 		before[i] = imported(names[i]);
 
-	// 1. Loading.
-	const HMODULE addon = LoadLibraryA(argv[1]);
+	// 1. Loading, as a game does it: a first device made only to look at the GPU (ReShade loads the add-on and unloads
+	// it again at once), then the real one.
+	HMODULE addon = load_like_reshade(argv[1]);
 	CHECK(addon != nullptr, "LoadLibrary failed (error %lu)", GetLastError());
 	if (addon == nullptr)
 		return 1;
 	CHECK(FakeAddons() == 1, "registered %d times", FakeAddons());
+	Sleep(100);
+	unload_like_reshade(addon);
+	CHECK(FakeAddons() == 0, "still registered after ReShade unloaded its add-ons");
+	{
+		const char *file = strrchr(argv[1], '\\') ? strrchr(argv[1], '\\') + 1 : strrchr(argv[1], '/') ? strrchr(argv[1], '/') + 1 : argv[1];
+		CHECK(GetModuleHandleA(file) == addon, "the add-on left memory (its hooks would point at nothing)");
+	}
+	addon = load_like_reshade(argv[1]);
+	CHECK(addon != nullptr && FakeAddons() == 1, "not registered again after ReShade loaded its add-ons again (%d)", FakeAddons());
+	if (addon == nullptr)
+		return 1;
+	OK("ReShade's unload and reload of its add-ons (a game's first, throwaway device): unregistered, still in memory, registered again");
 	const char *const *name = reinterpret_cast<const char *const *>(GetProcAddress(addon, "NAME"));
 	const char *const *description = reinterpret_cast<const char *const *>(GetProcAddress(addon, "DESCRIPTION"));
 	CHECK(name != nullptr && strcmp(*name, "Universal Frame Warp") == 0, "NAME export");
@@ -524,12 +560,44 @@ int main(int argc, char **argv)
 		FakeSetConfig("UniversalFrameWarp", "ExtraFrames", "0");
 	}
 
-	// 13. Unloading.
+	// 13. ReShade unloads its add-ons mid-game (the game remade its device): the game keeps its mouse meanwhile, and the
+	// warp works again once ReShade loads them again.
 	if (auto destroy = event<void(effect_runtime *)>(addon_event::destroy_effect_runtime))
 		destroy(&g_runtime);
-	CHECK(FreeLibrary(addon), "FreeLibrary failed");
+	unload_like_reshade(addon);
 	CHECK(FakeAddons() == 0, "still registered after unloading");
-	OK("the add-on unloads and unregisters");
+	int registered_events = 0;
+	for (int ev = 0; ev < 256; ev++)
+	{
+		void **list = nullptr;
+		registered_events += FakeEvents(ev, &list);
+	}
+	CHECK(registered_events == 0 && FakeOverlay("Universal Frame Warp") == nullptr, "%d events left registered", registered_events);
+	if (!anticheat && g_game_reports > 0)
+	{
+		const long long before_dx = g_game_dx;
+		move_mouse(5, 0, 4);
+		pump();
+		CHECK(g_game_dx == before_dx + 20 && g_game_bad == 0, "while unloaded, the game got %lld counts (expected 20), %lld unreadable",
+			g_game_dx - before_dx, g_game_bad);
+	}
+	addon = load_like_reshade(argv[1]);
+	CHECK(addon != nullptr && FakeAddons() == 1, "not registered again (%d)", FakeAddons());
+	if (!anticheat && g_game_reports > 0 && addon != nullptr)
+	{
+		reload_settings();
+		frame();
+		pump();
+		frame();
+		move_mouse(5, 0, 2); // 10 counts unread
+		frame();
+		const float yaw = 10 * 0.1f * 3.14159265f / 180;
+		CHECK(std::fabs(g_runtime.warp[0] - yaw) < 1e-5f, "after loading again, warp %f, expected %f", g_runtime.warp[0], yaw);
+		pump();
+	}
+	OK("ReShade unloads and reloads the add-on mid-game: events gone meanwhile, the game keeps its mouse, the warp works again");
+	if (addon != nullptr)
+		unload_like_reshade(addon);
 
 	printf(failures == 0 ? "harness%s: all checks passed\n" : "harness%s: %d failure(s)\n", anticheat ? " (anti-cheat)" : "", failures);
 	DestroyWindow(window);

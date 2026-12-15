@@ -49,8 +49,13 @@ static HMODULE g_module = nullptr;
 static const char *SECTION = "UniversalFrameWarp";
 static const char *EFFECT = "UniversalFrameWarp.fx";
 
+// Registered with ReShade now (between AddonInit and AddonUninit): its log, settings and menu can be used.
+static std::atomic<bool> g_registered{false};
+
 static void say(const char *fmt, ...)
 {
+	if (!g_registered.load())
+		return;
 	char text[1024];
 	va_list args;
 	va_start(args, fmt);
@@ -1031,63 +1036,106 @@ static void on_init_effect_runtime(effect_runtime *)
 	load_config();
 }
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+// --- Loading ---------------------------------------------------------------------------------------------------------
+// ReShade loads its add-ons when the game makes a Direct3D/Vulkan/OpenGL device and unloads them (FreeLibrary) when
+// the last one goes away, which many games do at startup with a device made only to look at the GPU. So the add-on is
+// registered in AddonInit and unregistered in AddonUninit, each time; but it stays in memory (pinned) from the first
+// load to the end of the game, because its hooks, its mouse thread and the window the game's raw input goes to all
+// point into it, and the game holds on to them. (Unloading it under them crashed the game.)
+
+static bool g_set_up = false; // the hooks and the mouse thread (once)
+
+static void register_everything()
 {
-	switch (reason)
+	reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
+	reshade::register_event<reshade::addon_event::reshade_begin_effects>(on_begin_effects);
+	reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(on_reloaded_effects);
+	reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
+	reshade::register_event<reshade::addon_event::reshade_present>(on_reshade_present);
+	reshade::register_event<reshade::addon_event::reshade_finish_effects>(on_finish_effects);
+	reshade::register_event<reshade::addon_event::present>(on_present);
+	reshade::register_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_effect_runtime);
+	extra::set_aim(aim_for_layer);
+	reshade::register_overlay("Universal Frame Warp", draw_overlay);
+}
+
+extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE)
+{
+	if (!g_set_up)
+		crash::start(addon, UFW_BUILD);
+	crash::first(g_set_up ? "init again: ReShade loaded its add-ons again" : "load: registering with ReShade");
+	if (!reshade::register_addon(addon))
 	{
-	case DLL_PROCESS_ATTACH:
-		crash::start(module, UFW_BUILD);
-		crash::first("load: registering with ReShade");
-		if (!reshade::register_addon(module))
-		{
-			crash::first("load: ReShade refused the add-on (too old a ReShade, or one without add-on support?)");
-			crash::stop();
-			return FALSE;
-		}
-		g_module = module;
-		crash::first("load: reading settings");
-		load_config();
-		crash::first("load: looking for an anti-cheat");
-		look_for_anticheat();
-		if (!g_anticheat.empty())
-		{
-			say("Universal Frame Warp: anti-cheat found (%s); nothing is hooked. Single-player games only.", g_anticheat.c_str());
-		}
-		else if (!config().take_over_mouse)
-		{
-			crash::first("load: TakeOverMouse=0, so nothing is hooked and the warp stays off");
-			say("Universal Frame Warp: TakeOverMouse is off; nothing is hooked and the warp stays off");
-		}
+		crash::first("load: ReShade refused the add-on (too old a ReShade, or one without add-on support?)");
+		if (!g_set_up)
+			crash::stop(); // (ReShade unloads it now: nothing of it may be left behind)
+		return false;
+	}
+	g_registered.store(true);
+	g_module = addon;
+	crash::first("load: reading settings");
+	load_config();
+
+	if (!g_set_up)
+	{
+		g_set_up = true;
+		// Never unloaded from here on (FreeLibrary leaves a pinned module where it is).
+		HMODULE pinned = nullptr;
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&AddonInit), &pinned))
+			say("Universal Frame Warp: could not stay loaded (error %lu); nothing is hooked", GetLastError());
 		else
 		{
-			// The real functions, before anything points at ours.
-			g_real_register = &RegisterRawInputDevices;
-			g_real_get_data = &GetRawInputData;
-			g_real_get_buffer = &GetRawInputBuffer;
-			g_real_get_proc = &GetProcAddress;
-			crash::first("load: hooking the game's raw input calls");
-			hook_modules();
-			crash::first("load: starting the mouse thread");
-			start_mouse();
+			crash::first("load: looking for an anti-cheat");
+			look_for_anticheat();
+			if (!g_anticheat.empty())
+			{
+				say("Universal Frame Warp: anti-cheat found (%s); nothing is hooked. Single-player games only.", g_anticheat.c_str());
+			}
+			else if (!config().take_over_mouse)
+			{
+				crash::first("load: TakeOverMouse=0, so nothing is hooked and the warp stays off");
+				say("Universal Frame Warp: TakeOverMouse is off; nothing is hooked and the warp stays off");
+			}
+			else
+			{
+				// The real functions, before anything points at ours.
+				g_real_register = &RegisterRawInputDevices;
+				g_real_get_data = &GetRawInputData;
+				g_real_get_buffer = &GetRawInputBuffer;
+				g_real_get_proc = &GetProcAddress;
+				crash::first("load: hooking the game's raw input calls");
+				hook_modules();
+				crash::first("load: starting the mouse thread");
+				start_mouse();
+			}
 		}
-		crash::first("load: registering events");
-		reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
-		reshade::register_event<reshade::addon_event::reshade_begin_effects>(on_begin_effects);
-		reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(on_reloaded_effects);
-		reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
-		reshade::register_event<reshade::addon_event::reshade_present>(on_reshade_present);
-		reshade::register_event<reshade::addon_event::reshade_finish_effects>(on_finish_effects);
-		reshade::register_event<reshade::addon_event::present>(on_present);
-		reshade::register_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_effect_runtime);
-		extra::set_aim(aim_for_layer);
-		reshade::register_overlay("Universal Frame Warp", draw_overlay);
-		crash::first("load: done");
-		break;
-	case DLL_PROCESS_DETACH:
-		extra::stop(); // (asks the layer's thread to end; never waits here, under the loader lock)
-		reshade::unregister_addon(module);
-		crash::stop();
-		break;
 	}
+	else if (!g_anticheat.empty())
+		say("Universal Frame Warp: anti-cheat found (%s); nothing is hooked. Single-player games only.", g_anticheat.c_str());
+	else if (g_real_register != nullptr)
+		say("Universal Frame Warp: loaded again; the mouse has stayed with the add-on meanwhile");
+
+	crash::first("load: registering events");
+	register_everything();
+	crash::first("load: done");
+	return true;
+}
+
+extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon, HMODULE)
+{
+	crash::first("uninit: ReShade is unloading its add-ons (the add-on stays in memory, its hooks stay)");
+	extra::shutdown();
+	g_effect_found = false;
+	g_overlay_open = false;
+	g_registered.store(false);
+	reshade::unregister_addon(addon);
+	crash::first("uninit: done");
+}
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+{
+	// Everything happens in AddonInit and AddonUninit, outside the loader lock.
+	if (reason == DLL_PROCESS_ATTACH)
+		g_module = module;
 	return TRUE;
 }

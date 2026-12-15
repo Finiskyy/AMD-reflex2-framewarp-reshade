@@ -496,6 +496,22 @@ void stop()
 	g_stop.store(true);
 }
 
+void shutdown()
+{
+	let_go_all();
+	if (g_thread == nullptr)
+		return;
+	g_stop.store(true);
+	if (WaitForSingleObject(g_thread, 5000) != WAIT_OBJECT_0)
+		say("Universal Frame Warp extra frames: the layer's thread did not end in time");
+	CloseHandle(g_thread);
+	g_thread = nullptr;
+	g_stop.store(false);
+	g_showing.store(false);
+	g_ready.store(false);
+	set_status("off");
+}
+
 // --- The layer's side (a thread of its own) -------------------------------------------------------------------------
 
 static const char *SHADER = R"(
