@@ -535,6 +535,26 @@ int main(int argc, char **argv)
 			OK("no warp while ReShade's menu is open");
 		}
 
+		// 9b. "Only while the cursor is hidden": a game that hides its cursor by setting none (SetCursor(nullptr)) is
+		// warped; a visible arrow pauses the warp (a menu).
+		FakeSetConfig("UniversalFrameWarp", "OnlyWhenCursorHidden", "1");
+		reload_settings();
+		SetCursor(nullptr);
+		frame();
+		CHECK(g_runtime.warp[2] == 1.f, "not warping with no cursor image set");
+		SetCursor(LoadCursorA(nullptr, IDC_ARROW));
+		frame();
+		{
+			CURSORINFO info = {sizeof(info)};
+			const bool arrow = GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) != 0 && info.hCursor != nullptr;
+			CHECK(!arrow || g_runtime.warp[2] == 0.f, "warping with the arrow showing");
+		}
+		SetCursor(nullptr);
+		FakeSetConfig("UniversalFrameWarp", "OnlyWhenCursorHidden", "0");
+		reload_settings();
+		frame();
+		OK("a cursor set to none counts as hidden (the warp runs); a visible arrow pauses it");
+
 		// 10. The menu, drawn in a real Dear ImGui context.
 		int commands = 0;
 		for (int i = 0; i < 3; i++)

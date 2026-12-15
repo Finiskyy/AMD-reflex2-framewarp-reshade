@@ -719,8 +719,10 @@ static void read_look(effect_runtime *runtime)
 
 static bool cursor_visible()
 {
+	// (Many games hide the cursor by setting none, SetCursor(nullptr), which leaves CURSOR_SHOWING set: no cursor image
+	// is hidden too.)
 	CURSORINFO info = {sizeof(info)};
-	return GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) != 0;
+	return GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) != 0 && info.hCursor != nullptr;
 }
 
 static void on_begin_effects(effect_runtime *runtime, command_list *, resource_view, resource_view)
