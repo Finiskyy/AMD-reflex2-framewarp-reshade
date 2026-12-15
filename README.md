@@ -4,6 +4,8 @@ FrameWarp is a ReShade add-on that uses NVIDIA Reflex 2 Frame Warp to update you
 
 **[Download v0.6.0](https://github.com/chasmlol/reflex2-framewarp-reshade/releases/tag/v0.6.0)** · [Manual install](docs/manual-install.md) · [Settings](#settings) · [Troubleshooting](#troubleshooting) · [Discord](https://discord.gg/zd5C6dv3y)
 
+> **AMD or Intel GPU, or another game?** See the experimental [Universal Frame Warp](universal/README.md). It's a vendor-neutral version for any single-player game in ReShade, with no NVIDIA runtime.
+
 > **Enable DLSS and DLSS Frame Generation in Cyberpunk's graphics settings.** The separate **Frame generation** checkbox in ReShade is optional. [Why are there two switches?](#first-launch)
 
 ## Install or update

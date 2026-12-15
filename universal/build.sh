@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Linux: cross-compiles the add-on with MinGW-w64 and checks everything that can be checked without Windows:
+#   - the core tests (timing, calibration, projection),
+#   - the shader, with ReShade's own FX compiler (built from ReShade's source), for HLSL and SPIR-V.
+# Needs: git, g++, x86_64-w64-mingw32-g++ (apt install mingw-w64).
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+deps="$here/../deps"
+out="$here/build"
+mkdir -p "$deps" "$out"
+
+[ -f "$deps/reshade-src/include/reshade.hpp" ] || git clone -q --depth 1 --branch v6.8.0 -c advice.detachedHead=false https://github.com/crosire/reshade.git "$deps/reshade-src"
+[ -f "$deps/reshade-shaders/Shaders/ReShade.fxh" ] || git clone -q --depth 1 --branch slim https://github.com/crosire/reshade-shaders.git "$deps/reshade-shaders"
+[ -f "$deps/spirv-headers/include/spirv/unified1/spirv.hpp" ] || git clone -q --depth 1 https://github.com/KhronosGroup/SPIRV-Headers.git "$deps/spirv-headers"
+if [ ! -f "$deps/imgui/imgui.h" ]; then
+	git init -q "$deps/imgui"
+	git -C "$deps/imgui" fetch -q --depth 1 https://github.com/ocornut/imgui.git 3912b3d9a9c1b3f17431aebafd86d2f40ee6e59c
+	git -C "$deps/imgui" -c advice.detachedHead=false checkout -q FETCH_HEAD
+fi
+
+echo "== core tests"
+g++ -std=c++20 -Wall -Wextra -O1 "$here/tests/core_tests.cpp" -o "$out/core_tests"
+"$out/core_tests"
+
+echo "== shader (ReShade FX compiler)"
+src="$deps/reshade-src/source"
+if [ ! -x "$out/fxcheck" ]; then
+	g++ -std=c++20 -O1 -w -I "$src" -I "$deps/spirv-headers/include/spirv/unified1" -I "$deps/reshade-src/include" "$here/tests/fxcheck.cpp" \
+		"$src/effect_lexer.cpp" "$src/effect_preprocessor.cpp" "$src/effect_parser_exp.cpp" "$src/effect_parser_stmt.cpp" \
+		"$src/effect_expression.cpp" "$src/effect_symbol_table.cpp" "$src/effect_codegen_hlsl.cpp" "$src/effect_codegen_spirv.cpp" -o "$out/fxcheck"
+fi
+"$out/fxcheck" "$here/shaders/UniversalFrameWarp.fx" "$deps/reshade-shaders/Shaders"
+
+echo "== add-on (MinGW-w64)"
+# ReShade's headers include <Windows.h>; MinGW's is <windows.h>.
+mkdir -p "$out/shim"
+echo '#include <windows.h>' > "$out/shim/Windows.h"
+x86_64-w64-mingw32-g++ -std=c++20 -O2 -shared -Wall -Wno-attributes -Wno-unused-parameter \
+	-isystem "$out/shim" -isystem "$deps/reshade-src/include" -isystem "$deps/imgui" \
+	"$here/src/universal_warp.cpp" -o "$out/UniversalFrameWarp.addon64" -static -lpsapi
+echo "Built $out/UniversalFrameWarp.addon64"

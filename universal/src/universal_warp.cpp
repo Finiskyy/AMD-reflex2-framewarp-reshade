@@ -1,0 +1,874 @@
+// Universal Frame Warp: a ReShade add-on that recreates the idea of NVIDIA Reflex 2 Frame Warp without NVIDIA's
+// runtime, for any GPU (AMD, Intel, NVIDIA) and any single-player game that reads the mouse through Raw Input.
+//
+// What it does, each frame:
+//   1. The mouse's raw input arrives at a window of the add-on's first (on a thread of its own) and is then passed
+//      on to the game, which reads the same reports in the same order. So the add-on knows every report the moment
+//      it arrives, and which of them the game has read.
+//   2. Just before ReShade's effects run on a finished frame, the add-on works out how far the mouse has turned the
+//      camera since the game read it for that frame (calibrated by one full turn in the game).
+//   3. It hands that turn to UniversalFrameWarp.fx, which turns the finished picture by the same amount.
+//
+// It touches no game code and no game memory: only the import tables' entries for three Raw Input functions.
+// It refuses to run when it sees an anti-cheat. Single-player games only.
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+
+#define ImTextureID ImU64
+#include <imgui.h>
+#include <reshade.hpp>
+
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "warp_core.h"
+
+using namespace reshade::api;
+
+extern "C" __declspec(dllexport) const char *NAME = "Universal Frame Warp";
+extern "C" __declspec(dllexport) const char *DESCRIPTION =
+	"Reflex 2 style frame warp for any GPU and any single-player game: turns the finished picture by the mouse movement "
+	"the game has not drawn yet. Needs UniversalFrameWarp.fx.";
+
+static HMODULE g_module = nullptr;
+static const char *SECTION = "UniversalFrameWarp";
+static const char *EFFECT = "UniversalFrameWarp.fx";
+
+static void say(const char *fmt, ...)
+{
+	char text[1024];
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(text, sizeof(text), fmt, args);
+	va_end(args);
+	reshade::log::message(reshade::log::level::info, text);
+}
+
+static uint64_t now_us()
+{
+	static const LONGLONG frequency = [] {
+		LARGE_INTEGER f;
+		QueryPerformanceFrequency(&f);
+		return f.QuadPart;
+	}();
+	LARGE_INTEGER t;
+	QueryPerformanceCounter(&t);
+	return static_cast<uint64_t>(t.QuadPart / frequency * 1000000 + (t.QuadPart % frequency) * 1000000 / frequency);
+}
+
+// --- Settings ------------------------------------------------------------------------------------------------------
+
+struct Config
+{
+	bool enabled = true;
+	ufw::Settings warp;
+	int toggle_key = VK_F10;
+	bool only_when_cursor_hidden = true;
+	bool take_over_mouse = true;
+};
+static Config g_config;
+static std::mutex g_config_lock;
+
+static void load_config()
+{
+	Config c;
+	reshade::get_config_value(nullptr, SECTION, "Enabled", c.enabled);
+	reshade::get_config_value(nullptr, SECTION, "CountsPer360", c.warp.counts_per_360);
+	reshade::get_config_value(nullptr, SECTION, "PitchScale", c.warp.pitch_scale);
+	reshade::get_config_value(nullptr, SECTION, "InvertY", c.warp.invert_y);
+	reshade::get_config_value(nullptr, SECTION, "FrameLag", c.warp.frame_lag);
+	reshade::get_config_value(nullptr, SECTION, "AheadMs", c.warp.ahead_ms);
+	reshade::get_config_value(nullptr, SECTION, "DelayMs", c.warp.delay_ms);
+	reshade::get_config_value(nullptr, SECTION, "MaxDegrees", c.warp.max_deg);
+	reshade::get_config_value(nullptr, SECTION, "WorldUp", c.warp.world_up);
+	reshade::get_config_value(nullptr, SECTION, "ToggleKey", c.toggle_key);
+	reshade::get_config_value(nullptr, SECTION, "OnlyWhenCursorHidden", c.only_when_cursor_hidden);
+	reshade::get_config_value(nullptr, SECTION, "TakeOverMouse", c.take_over_mouse);
+	std::lock_guard<std::mutex> lock(g_config_lock);
+	g_config = c;
+}
+
+static void save_config()
+{
+	Config c;
+	{
+		std::lock_guard<std::mutex> lock(g_config_lock);
+		c = g_config;
+	}
+	reshade::set_config_value(nullptr, SECTION, "Enabled", c.enabled);
+	reshade::set_config_value(nullptr, SECTION, "CountsPer360", c.warp.counts_per_360);
+	reshade::set_config_value(nullptr, SECTION, "PitchScale", c.warp.pitch_scale);
+	reshade::set_config_value(nullptr, SECTION, "InvertY", c.warp.invert_y);
+	reshade::set_config_value(nullptr, SECTION, "FrameLag", c.warp.frame_lag);
+	reshade::set_config_value(nullptr, SECTION, "AheadMs", c.warp.ahead_ms);
+	reshade::set_config_value(nullptr, SECTION, "DelayMs", c.warp.delay_ms);
+	reshade::set_config_value(nullptr, SECTION, "MaxDegrees", c.warp.max_deg);
+	reshade::set_config_value(nullptr, SECTION, "WorldUp", c.warp.world_up);
+	reshade::set_config_value(nullptr, SECTION, "ToggleKey", c.toggle_key);
+	reshade::set_config_value(nullptr, SECTION, "OnlyWhenCursorHidden", c.only_when_cursor_hidden);
+	reshade::set_config_value(nullptr, SECTION, "TakeOverMouse", c.take_over_mouse);
+}
+
+static Config config()
+{
+	std::lock_guard<std::mutex> lock(g_config_lock);
+	return g_config;
+}
+
+// --- Anti-cheat ----------------------------------------------------------------------------------------------------
+// Never run in a game with an anti-cheat: those are online games, and hooking them can get an account banned.
+
+static std::string g_anticheat;
+
+static bool file_exists(const std::wstring &path)
+{
+	return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+static void look_for_anticheat()
+{
+	static const wchar_t *modules[] = {L"EasyAntiCheat_x64.dll", L"EasyAntiCheat_EOS_x64.dll", L"BEClient_x64.dll", L"BEClient.dll",
+		L"vgk.sys", L"EOSAntiCheat.dll", L"xigncode3.dll", L"GameGuard.des", L"nProtect.dll", L"ace_x64.dll", L"PnkBstrA.exe"};
+	for (const wchar_t *name : modules)
+		if (GetModuleHandleW(name) != nullptr)
+		{
+			char narrow[128];
+			WideCharToMultiByte(CP_UTF8, 0, name, -1, narrow, sizeof(narrow), nullptr, nullptr);
+			g_anticheat = narrow;
+			return;
+		}
+	wchar_t exe[MAX_PATH];
+	if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0)
+		return;
+	std::wstring folder = exe;
+	folder.resize(folder.find_last_of(L"\\/") + 1);
+	static const wchar_t *folders[] = {L"EasyAntiCheat", L"BattlEye", L"..\\EasyAntiCheat", L"..\\BattlEye", L"..\\..\\EasyAntiCheat",
+		L"..\\..\\BattlEye"};
+	for (const wchar_t *name : folders)
+		if (file_exists(folder + name))
+		{
+			char narrow[128];
+			WideCharToMultiByte(CP_UTF8, 0, name, -1, narrow, sizeof(narrow), nullptr, nullptr);
+			g_anticheat = std::string("folder ") + narrow;
+			return;
+		}
+}
+
+// --- The mouse, as it arrives ---------------------------------------------------------------------------------------
+//
+// The game's registration for the mouse's raw input is changed to name a window of the add-on's (RIDEV_INPUTSINK, so
+// it gets every report). Each report is kept, and posted to the game's window as the WM_INPUT the game would have
+// had, with a made-up handle; when the game asks for that handle's data it is given the kept report.
+
+struct Kept
+{
+	RAWINPUTHEADER header;
+	RAWMOUSE mouse;
+	std::atomic<bool> passed{false}; // posted to the game (else: it is not the game's to read)
+};
+static const uint64_t KEPT = 16384;
+static Kept g_kept[KEPT];
+static ufw::Timeline<KEPT> g_mouse;
+// The newest report the game has read (or will never be given).
+static std::atomic<uint64_t> g_game_took{0};
+static std::atomic<uint64_t> g_game_reads{0}, g_game_last_read_us{0};
+
+static HWND g_mouse_window = nullptr;
+static std::atomic<HWND> g_game_mouse_window{nullptr};
+static std::atomic<DWORD> g_game_mouse_flags{0};
+static std::atomic<bool> g_taken{false};
+static std::atomic<uint64_t> g_passed_on{0}, g_kept_back{0};
+static const uintptr_t MADE_UP = 0x5546000000000000ull, MADE_UP_MASK = 0xFFFF000000000000ull;
+
+static void took(uint64_t report)
+{
+	uint64_t before = g_game_took.load(std::memory_order_relaxed);
+	while (before < report && !g_game_took.compare_exchange_weak(before, report))
+	{
+	}
+	g_game_reads.fetch_add(1, std::memory_order_relaxed);
+	g_game_last_read_us.store(now_us(), std::memory_order_relaxed);
+}
+
+static bool game_in_front()
+{
+	const HWND focus = GetForegroundWindow();
+	if (focus == nullptr)
+		return false;
+	DWORD process = 0;
+	GetWindowThreadProcessId(focus, &process);
+	return process == GetCurrentProcessId();
+}
+
+static LRESULT CALLBACK mouse_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
+{
+	if (message == WM_INPUT)
+	{
+		struct
+		{
+			RAWINPUTHEADER header;
+			RAWMOUSE mouse;
+			BYTE more[128];
+		} raw;
+		UINT size = sizeof(raw);
+		if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1) &&
+			raw.header.dwType == RIM_TYPEMOUSE)
+		{
+			HWND to = g_game_mouse_window.load(std::memory_order_relaxed);
+			if (to == nullptr)
+				to = GetForegroundWindow();
+			const bool front = game_in_front();
+			const bool sink = (g_game_mouse_flags.load(std::memory_order_relaxed) & RIDEV_INPUTSINK) != 0;
+			const bool passed = to != nullptr && (front || sink);
+			const bool relative = passed && front && (raw.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0;
+			const uint64_t report = g_mouse.newest() + 1;
+			Kept &one = g_kept[report % KEPT];
+			one.header = raw.header;
+			one.mouse = raw.mouse;
+			one.passed.store(false, std::memory_order_relaxed);
+			g_mouse.push(relative ? raw.mouse.lLastX : 0, relative ? raw.mouse.lLastY : 0, now_us());
+			if (passed)
+				one.passed.store(true, std::memory_order_release);
+			if (passed && PostMessageW(to, WM_INPUT, front ? RIM_INPUT : RIM_INPUTSINK, static_cast<LPARAM>(MADE_UP | report)))
+				g_passed_on++;
+			else
+			{
+				one.passed.store(false, std::memory_order_relaxed);
+				took(report);
+				g_kept_back++;
+			}
+		}
+	}
+	return DefWindowProcW(window, message, wparam, lparam);
+}
+
+static DWORD WINAPI mouse_thread(void *ready)
+{
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+	WNDCLASSW cls = {};
+	cls.lpfnWndProc = mouse_proc;
+	cls.hInstance = g_module;
+	cls.lpszClassName = L"UniversalFrameWarpMouse";
+	RegisterClassW(&cls);
+	g_mouse_window = CreateWindowExW(0, cls.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_module, nullptr);
+	SetEvent(static_cast<HANDLE>(ready));
+	if (g_mouse_window == nullptr)
+		return 1;
+	MSG message;
+	while (GetMessageW(&message, nullptr, 0, 0) > 0)
+		DispatchMessageW(&message);
+	return 0;
+}
+
+// The game's registration for the mouse, with the add-on's window in place of its own. Only for a plain mouse one.
+static bool ours_instead(RAWINPUTDEVICE &device)
+{
+	const DWORD kind = device.dwFlags & 0x30;
+	if (g_mouse_window == nullptr || device.usUsagePage != 1 || device.usUsage != 2 || (device.dwFlags & RIDEV_REMOVE) != 0 ||
+		kind == RIDEV_EXCLUDE || kind == RIDEV_PAGEONLY)
+		return false;
+	// (The game's other flags, RIDEV_NOLEGACY among them, are kept: it still wants what it asked for.)
+	g_game_mouse_flags.store(device.dwFlags);
+	g_game_mouse_window.store(device.hwndTarget);
+	device.dwFlags |= RIDEV_INPUTSINK;
+	device.hwndTarget = g_mouse_window;
+	return true;
+}
+
+// --- The game's calls ----------------------------------------------------------------------------------------------
+
+using RegisterRawInputDevicesFn = BOOL WINAPI(PCRAWINPUTDEVICE, UINT, UINT);
+using GetRawInputDataFn = UINT WINAPI(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+using GetRawInputBufferFn = UINT WINAPI(PRAWINPUT, PUINT, UINT);
+using GetProcAddressFn = FARPROC WINAPI(HMODULE, LPCSTR);
+static RegisterRawInputDevicesFn *g_real_register = nullptr;
+static GetRawInputDataFn *g_real_get_data = nullptr;
+static GetRawInputBufferFn *g_real_get_buffer = nullptr;
+static GetProcAddressFn *g_real_get_proc = nullptr;
+
+static BOOL WINAPI on_register_raw_input_devices(PCRAWINPUTDEVICE devices, UINT count, UINT size)
+{
+	if (!config().take_over_mouse || devices == nullptr || size != sizeof(RAWINPUTDEVICE) || count == 0 || count > 64)
+		return g_real_register(devices, count, size);
+	RAWINPUTDEVICE mine[64];
+	memcpy(mine, devices, count * sizeof(RAWINPUTDEVICE));
+	bool taking = false, leaving = false;
+	for (UINT i = 0; i < count; i++)
+	{
+		if (mine[i].usUsagePage == 1 && mine[i].usUsage == 2 && (mine[i].dwFlags & RIDEV_REMOVE) != 0)
+			leaving = true;
+		else if (ours_instead(mine[i]))
+			taking = true;
+	}
+	const BOOL done = g_real_register(mine, count, size);
+	if (done && (taking || leaving))
+	{
+		g_taken.store(taking);
+		say("Universal Frame Warp: the game %s the mouse's raw input (flags 0x%lX)", taking ? "registered for" : "let go of", g_game_mouse_flags.load());
+	}
+	return done;
+}
+
+static UINT copy_kept(uint64_t report, UINT command, LPVOID data, PUINT size, UINT header_size)
+{
+	const uint64_t newest = g_mouse.newest();
+	const UINT whole = command == RID_HEADER ? sizeof(RAWINPUTHEADER) : sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE);
+	if (report == 0 || report > newest || newest - report >= KEPT - 2 || size == nullptr || header_size != sizeof(RAWINPUTHEADER) ||
+		(command != RID_INPUT && command != RID_HEADER))
+	{
+		SetLastError(ERROR_INVALID_HANDLE);
+		return static_cast<UINT>(-1);
+	}
+	if (data == nullptr)
+	{
+		*size = whole;
+		return 0;
+	}
+	if (*size < whole)
+	{
+		*size = whole;
+		SetLastError(ERROR_INSUFFICIENT_BUFFER);
+		return static_cast<UINT>(-1);
+	}
+	memcpy(data, &g_kept[report % KEPT], whole);
+	return whole;
+}
+
+static UINT WINAPI on_get_raw_input_data(HRAWINPUT input, UINT command, LPVOID data, PUINT size, UINT header_size)
+{
+	if ((reinterpret_cast<uintptr_t>(input) & MADE_UP_MASK) != MADE_UP)
+		return g_real_get_data(input, command, data, size, header_size);
+	const uint64_t report = reinterpret_cast<uintptr_t>(input) & ~MADE_UP_MASK;
+	const UINT result = copy_kept(report, command, data, size, header_size);
+	if (data != nullptr && result != static_cast<UINT>(-1) && command == RID_INPUT)
+		took(report);
+	return result;
+}
+
+// A game that reads raw input in batches: the system's queue no longer holds the mouse's reports (they go to the
+// add-on's window), so the ones passed on and not read yet are added after whatever the system hands over.
+static UINT WINAPI on_get_raw_input_buffer(PRAWINPUT data, PUINT size, UINT header_size)
+{
+	UINT got = g_real_get_buffer(data, size, header_size);
+	if (data == nullptr || size == nullptr || got == static_cast<UINT>(-1) || header_size != sizeof(RAWINPUTHEADER) || !g_taken.load())
+		return got;
+	const UINT capacity = *size;
+	// Walk past what the system wrote.
+	BYTE *end = reinterpret_cast<BYTE *>(data);
+	for (UINT i = 0; i < got; i++)
+	{
+		// (NEXTRAWINPUTBLOCK: the next block starts on an 8-byte boundary after this one's dwSize bytes.)
+		const uintptr_t next = reinterpret_cast<uintptr_t>(end) + reinterpret_cast<const RAWINPUTHEADER *>(end)->dwSize;
+		end = reinterpret_cast<BYTE *>((next + 7) & ~static_cast<uintptr_t>(7));
+	}
+	const UINT one = static_cast<UINT>((sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) + 7) & ~static_cast<size_t>(7));
+	const uint64_t newest = g_mouse.newest();
+	uint64_t report = g_game_took.load() + 1;
+	if (newest >= KEPT - 2 && report < newest - (KEPT - 2))
+		report = newest - (KEPT - 2);
+	uint64_t last = 0;
+	for (; report <= newest; report++)
+	{
+		if (!g_kept[report % KEPT].passed.load(std::memory_order_acquire))
+			continue;
+		if (static_cast<UINT>(end - reinterpret_cast<BYTE *>(data)) + one > capacity)
+			break;
+		memset(end, 0, one);
+		memcpy(end, &g_kept[report % KEPT], sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE));
+		reinterpret_cast<RAWINPUTHEADER *>(end)->dwSize = one;
+		end += one;
+		got++;
+		last = report;
+	}
+	if (last != 0)
+		took(last);
+	return got;
+}
+
+static FARPROC WINAPI on_get_proc_address(HMODULE module, LPCSTR name);
+
+// Points `module`'s import of `name` from `dll` at `ours`; what it pointed at before, or null if not imported.
+static void *redirect(HMODULE module, const char *dll, const char *name, void *ours)
+{
+	const auto base = reinterpret_cast<uint8_t *>(module);
+	const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+	if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+		return nullptr;
+	const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+	if (nt->Signature != IMAGE_NT_SIGNATURE)
+		return nullptr;
+	const IMAGE_DATA_DIRECTORY &directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+	if (directory.VirtualAddress == 0)
+		return nullptr;
+	for (auto imports = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(base + directory.VirtualAddress); imports->Name != 0; imports++)
+	{
+		if (_stricmp(reinterpret_cast<const char *>(base + imports->Name), dll) != 0 || imports->OriginalFirstThunk == 0)
+			continue;
+		auto names = reinterpret_cast<const IMAGE_THUNK_DATA *>(base + imports->OriginalFirstThunk);
+		auto slots = reinterpret_cast<IMAGE_THUNK_DATA *>(base + imports->FirstThunk);
+		for (; names->u1.AddressOfData != 0; names++, slots++)
+		{
+			if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
+				continue;
+			const auto by_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME *>(base + names->u1.AddressOfData);
+			if (strcmp(reinterpret_cast<const char *>(by_name->Name), name) != 0)
+				continue;
+			void *before = reinterpret_cast<void *>(slots->u1.Function);
+			if (before == ours)
+				return before;
+			DWORD protection = 0;
+			if (!VirtualProtect(&slots->u1.Function, sizeof(void *), PAGE_READWRITE, &protection))
+				return nullptr;
+			slots->u1.Function = reinterpret_cast<ULONG_PTR>(ours);
+			VirtualProtect(&slots->u1.Function, sizeof(void *), protection, &protection);
+			return before;
+		}
+	}
+	return nullptr;
+}
+
+struct Hook
+{
+	const char *dll, *name;
+	void *ours;
+};
+static const Hook HOOKS[] = {
+	{"USER32.dll", "RegisterRawInputDevices", reinterpret_cast<void *>(&on_register_raw_input_devices)},
+	{"USER32.dll", "GetRawInputData", reinterpret_cast<void *>(&on_get_raw_input_data)},
+	{"USER32.dll", "GetRawInputBuffer", reinterpret_cast<void *>(&on_get_raw_input_buffer)},
+	{"KERNEL32.dll", "GetProcAddress", reinterpret_cast<void *>(&on_get_proc_address)},
+	{"api-ms-win-core-libraryloader-l1-2-0.dll", "GetProcAddress", reinterpret_cast<void *>(&on_get_proc_address)},
+};
+
+static FARPROC WINAPI on_get_proc_address(HMODULE module, LPCSTR name)
+{
+	FARPROC found = g_real_get_proc(module, name);
+	if (found == nullptr || reinterpret_cast<uintptr_t>(name) <= 0xFFFF)
+		return found;
+	if (strcmp(name, "RegisterRawInputDevices") == 0)
+		return reinterpret_cast<FARPROC>(&on_register_raw_input_devices);
+	if (strcmp(name, "GetRawInputData") == 0)
+		return reinterpret_cast<FARPROC>(&on_get_raw_input_data);
+	if (strcmp(name, "GetRawInputBuffer") == 0)
+		return reinterpret_cast<FARPROC>(&on_get_raw_input_buffer);
+	return found;
+}
+
+// Every module of the game's own (not Windows', not ReShade's, not this one): engines read input from DLLs too.
+static std::vector<HMODULE> g_hooked;
+
+static bool is_game_module(HMODULE module)
+{
+	if (module == g_module)
+		return false;
+	if (GetProcAddress(module, "ReShadeRegisterAddon") != nullptr)
+		return false;
+	wchar_t path[MAX_PATH], windows[MAX_PATH];
+	if (GetModuleFileNameW(module, path, MAX_PATH) == 0 || GetWindowsDirectoryW(windows, MAX_PATH) == 0)
+		return false;
+	return _wcsnicmp(path, windows, wcslen(windows)) != 0;
+}
+
+static void hook_modules()
+{
+	HMODULE modules[1024];
+	DWORD needed = 0;
+	if (!EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &needed))
+		return;
+	const DWORD count = std::min<DWORD>(needed / sizeof(HMODULE), 1024);
+	for (DWORD i = 0; i < count; i++)
+	{
+		const HMODULE module = modules[i];
+		bool known = false;
+		for (HMODULE done : g_hooked)
+			known |= done == module;
+		if (known || !is_game_module(module))
+			continue;
+		g_hooked.push_back(module);
+		int hooked = 0;
+		for (const Hook &hook : HOOKS)
+		{
+			if (redirect(module, hook.dll, hook.name, hook.ours) != nullptr)
+				hooked++;
+		}
+		if (hooked > 0)
+		{
+			char path[MAX_PATH] = "";
+			GetModuleFileNameA(module, path, MAX_PATH);
+			say("Universal Frame Warp: %d raw input call(s) of %s now pass through the add-on", hooked, path);
+		}
+	}
+}
+
+// Once: the window, and the mouse if the game has registered for it already.
+static void start_mouse()
+{
+	const HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	const HANDLE thread = ready != nullptr ? CreateThread(nullptr, 0, mouse_thread, ready, 0, nullptr) : nullptr;
+	if (thread == nullptr || WaitForSingleObject(ready, 2000) != WAIT_OBJECT_0 || g_mouse_window == nullptr)
+	{
+		say("Universal Frame Warp: no window for the mouse; the warp stays off");
+		return;
+	}
+	CloseHandle(thread);
+	CloseHandle(ready);
+	UINT count = 0;
+	GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE));
+	RAWINPUTDEVICE devices[64];
+	if (count == 0 || count > 64 || GetRegisteredRawInputDevices(devices, &count, sizeof(RAWINPUTDEVICE)) == static_cast<UINT>(-1))
+	{
+		say("Universal Frame Warp: the game has not registered for raw input yet; the mouse is taken over when it does");
+		return;
+	}
+	for (UINT i = 0; i < count; i++)
+		if (ours_instead(devices[i]) && g_real_register(&devices[i], 1, sizeof(RAWINPUTDEVICE)))
+		{
+			g_taken.store(true);
+			say("Universal Frame Warp: the game had registered for the mouse's raw input; it arrives at the add-on first now");
+			return;
+		}
+}
+
+// --- Each frame ----------------------------------------------------------------------------------------------------
+
+static ufw::FrameHistory g_frames;
+static ufw::PitchEstimate g_pitch;
+static uint64_t g_pitch_report = 0;
+static ufw::Calibrator g_calibrator;
+static ufw::Warp g_last_warp;
+static bool g_last_active = false;
+static const char *g_why_off = "starting";
+static bool g_effect_found = false;
+static bool g_overlay_open = false;
+static uint64_t g_last_scan_us = 0;
+static bool g_waiting_for_key = false;
+
+static bool cursor_visible()
+{
+	CURSORINFO info = {sizeof(info)};
+	return GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) != 0;
+}
+
+static void on_begin_effects(effect_runtime *runtime, command_list *, resource_view, resource_view)
+{
+	const uint64_t now = now_us();
+	if (g_anticheat.empty() && now - g_last_scan_us > 2000000)
+	{
+		g_last_scan_us = now;
+		hook_modules(); // modules loaded since
+	}
+	Config c = config();
+	if (c.toggle_key != 0 && !g_waiting_for_key && !runtime->is_key_down(VK_CONTROL) && runtime->is_key_pressed(c.toggle_key))
+	{
+		std::lock_guard<std::mutex> lock(g_config_lock);
+		g_config.enabled = !g_config.enabled;
+		c.enabled = g_config.enabled;
+		say("Universal Frame Warp: %s", c.enabled ? "on" : "off");
+	}
+
+	g_frames.push(g_game_took.load(std::memory_order_acquire));
+	const uint64_t rendered = g_frames.rendered(c.warp.frame_lag);
+
+	if (c.warp.world_up)
+	{
+		const ufw::Report a = g_mouse.at(g_pitch_report), b = g_mouse.at(rendered);
+		if (rendered > g_pitch_report)
+			g_pitch.add(b.sum_y - a.sum_y, c.warp);
+		g_pitch_report = rendered;
+	}
+
+	const effect_uniform_variable warp = runtime->find_uniform_variable(EFFECT, "UFW_Warp");
+	g_effect_found = warp != 0;
+
+	const char *why = nullptr;
+	if (!g_anticheat.empty())
+		why = "an anti-cheat was found";
+	else if (!c.enabled)
+		why = "turned off";
+	else if (!g_taken.load())
+		why = "the game has not registered for raw mouse input";
+	else if (c.warp.counts_per_360 <= 0)
+		why = "not calibrated";
+	else if (!game_in_front())
+		why = "the game is not in front";
+	else if (g_overlay_open)
+		why = "the ReShade menu is open";
+	else if (c.only_when_cursor_hidden && cursor_visible())
+		why = "the cursor is showing (a menu?)";
+	else if (g_calibrator.running())
+		why = "calibrating";
+	else if (!g_effect_found)
+		why = "UniversalFrameWarp.fx is not loaded (or performance mode hides it)";
+
+	ufw::Warp w;
+	if (why == nullptr)
+		w = ufw::compute_warp(g_mouse, rendered, now, c.warp);
+	g_last_warp = w;
+	g_last_active = why == nullptr && w.valid;
+	g_why_off = why != nullptr ? why : "";
+	if (g_effect_found)
+	{
+		const float values[4] = {static_cast<float>(w.yaw), static_cast<float>(w.pitch), g_last_active ? 1.f : 0.f,
+			static_cast<float>(c.warp.world_up ? g_pitch.radians() : 0.0)};
+		runtime->set_uniform_value_float(warp, values, 4);
+	}
+}
+
+static void on_reloaded_effects(effect_runtime *runtime)
+{
+	// Make sure the effect is on and stays last, and say so if it is missing.
+	const effect_technique technique = runtime->find_technique(EFFECT, "UniversalFrameWarp");
+	if (technique == 0)
+		say("Universal Frame Warp: UniversalFrameWarp.fx was not found among the effects; copy it to reshade-shaders\\Shaders");
+}
+
+static bool on_open_overlay(effect_runtime *, bool open, input_source)
+{
+	g_overlay_open = open;
+	return false; // (never stops it opening)
+}
+
+// --- The menu ------------------------------------------------------------------------------------------------------
+
+static const char *key_name(int key)
+{
+	static char text[64];
+	if (key == 0)
+		return "none";
+	const UINT scan = MapVirtualKeyW(key, MAPVK_VK_TO_VSC);
+	LONG lparam = static_cast<LONG>(scan << 16);
+	if ((key >= VK_PRIOR && key <= VK_HELP) || key == VK_DIVIDE || key == VK_NUMLOCK)
+		lparam |= 1 << 24;
+	if (GetKeyNameTextA(lparam, text, sizeof(text)) == 0)
+		snprintf(text, sizeof(text), "key %d", key);
+	return text;
+}
+
+static void draw_overlay(effect_runtime *runtime)
+{
+	Config c = config();
+	bool changed = false;
+
+	if (!g_anticheat.empty())
+	{
+		ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "Off: an anti-cheat was found (%s).", g_anticheat.c_str());
+		ImGui::TextWrapped("This add-on is for single-player games only. It has not touched this game.");
+		return;
+	}
+
+	changed |= ImGui::Checkbox("Frame warp", &c.enabled);
+	ImGui::SameLine();
+	ImGui::TextDisabled("(%s toggles)", key_name(c.toggle_key));
+	if (g_last_active)
+		ImGui::TextColored(ImVec4(0.4f, 1, 0.4f, 1), "Warping: %+.2f deg across, %+.2f deg up", g_last_warp.yaw * 180 / ufw::PI,
+			g_last_warp.pitch * 180 / ufw::PI);
+	else
+		ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Not warping: %s", g_why_off);
+
+	// Calibration.
+	ImGui::SeparatorText("Calibration (once per game and sensitivity)");
+	const int64_t sum_x = g_mouse.at(g_mouse.newest()).sum_x;
+	if (c.warp.counts_per_360 > 0)
+		ImGui::Text("%.0f mouse counts turn the camera once around (%.4f deg per count)", c.warp.counts_per_360, 360.0 / c.warp.counts_per_360);
+	else
+		ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Not calibrated yet.");
+	if (!g_calibrator.running())
+	{
+		ImGui::TextWrapped("Close this menu, line the crosshair up with something, then press %s; turn exactly once around "
+		                   "(slowly, with the mouse only) until it lines up again and press %s again.",
+			"Ctrl+F10", "Ctrl+F10");
+		if (ImGui::Button("Start calibration now"))
+			g_calibrator.begin(sum_x);
+	}
+	else
+	{
+		ImGui::Text("Calibrating: %lld counts so far", static_cast<long long>(g_calibrator.so_far(sum_x)));
+		if (ImGui::Button("Finish"))
+		{
+			const double counts = g_calibrator.end(sum_x);
+			if (counts > 0)
+			{
+				c.warp.counts_per_360 = counts;
+				changed = true;
+			}
+		}
+	}
+	double typed = c.warp.counts_per_360;
+	if (ImGui::InputDouble("Counts per 360", &typed, 0, 0, "%.1f") && typed >= 0)
+	{
+		c.warp.counts_per_360 = typed;
+		changed = true;
+	}
+	ImGui::SetItemTooltip("If you know it: (360 / the game's degrees per count). Changing the in-game sensitivity needs a new value.");
+
+	// Timing.
+	ImGui::SeparatorText("Timing");
+	int lag = static_cast<int>(c.warp.frame_lag);
+	if (ImGui::SliderInt("Frame lag", &lag, 0, 3))
+	{
+		c.warp.frame_lag = static_cast<uint32_t>(lag);
+		changed = true;
+	}
+	ImGui::SetItemTooltip("How many frames the game shows a frame after reading the mouse for it.\n"
+	                      "Turn steadily, then stop sharply: if the picture springs back past where it stops, raise it;\n"
+	                      "if it trails behind and then catches up, lower it. Most engines: 1 (some: 0 or 2).");
+	float ahead = static_cast<float>(c.warp.ahead_ms), delay = static_cast<float>(c.warp.delay_ms);
+	if (ImGui::SliderFloat("Draw ahead (ms)", &ahead, 0, 20, "%.1f"))
+	{
+		c.warp.ahead_ms = ahead;
+		changed = true;
+	}
+	ImGui::SetItemTooltip("Aim where the mouse is heading this much later: covers the time from here to the screen.\n"
+	                      "Overshoots when you stop. 0: off.");
+	if (ImGui::SliderFloat("Input delay (ms)", &delay, 0, 30, "%.1f"))
+	{
+		c.warp.delay_ms = delay;
+		changed = true;
+	}
+	ImGui::SetItemTooltip("Aim where the mouse pointed this much earlier: a smaller warp (narrower edge smear), a slower turn.");
+
+	// Mouse.
+	ImGui::SeparatorText("Mouse");
+	changed |= ImGui::Checkbox("Invert vertical", &c.warp.invert_y);
+	float pitch_scale = static_cast<float>(c.warp.pitch_scale);
+	if (ImGui::SliderFloat("Vertical sensitivity", &pitch_scale, 0.1f, 3.f, "%.2fx"))
+	{
+		c.warp.pitch_scale = pitch_scale;
+		changed = true;
+	}
+	ImGui::SetItemTooltip("If the game turns up and down at a different rate from side to side.");
+	float most = static_cast<float>(c.warp.max_deg);
+	if (ImGui::SliderFloat("Largest warp (deg)", &most, 1, 45, "%.0f"))
+	{
+		c.warp.max_deg = most;
+		changed = true;
+	}
+	changed |= ImGui::Checkbox("Only while the cursor is hidden", &c.only_when_cursor_hidden);
+	ImGui::SetItemTooltip("Menus and inventories show the cursor; the mouse does not turn the camera there.");
+	changed |= ImGui::Checkbox("Turn around the world's up (experimental)", &c.warp.world_up);
+	ImGui::SetItemTooltip("More accurate while looking far up or down, using a pitch guessed from the mouse.\n"
+	                      "Look straight up and down once after loading so the guess meets the game's limits.");
+	if (c.warp.world_up && ImGui::Button("Reset pitch guess (look level, then press)"))
+		g_pitch.reset();
+	if (ImGui::Button(g_waiting_for_key ? "Press a key..." : "Change toggle key"))
+		g_waiting_for_key = true;
+	if (g_waiting_for_key)
+		for (int key = 8; key < 256; key++)
+			if (key != VK_LBUTTON && key != VK_RBUTTON && runtime->is_key_pressed(key))
+			{
+				c.toggle_key = key == VK_ESCAPE ? 0 : key;
+				g_waiting_for_key = false;
+				changed = true;
+				break;
+			}
+
+	// Status.
+	if (ImGui::CollapsingHeader("Status"))
+	{
+		ImGui::Text("Mouse taken over: %s (flags 0x%lX)", g_taken.load() ? "yes" : "no", g_game_mouse_flags.load());
+		ImGui::Text("Reports: %llu arrived, %llu passed on, %llu kept back", static_cast<unsigned long long>(g_mouse.newest()),
+			static_cast<unsigned long long>(g_passed_on.load()), static_cast<unsigned long long>(g_kept_back.load()));
+		ImGui::Text("Game reads: %llu, newest report read %llu", static_cast<unsigned long long>(g_game_reads.load()),
+			static_cast<unsigned long long>(g_game_took.load()));
+		ImGui::Text("Warp from %lld, %lld counts", static_cast<long long>(g_last_warp.dx), static_cast<long long>(g_last_warp.dy));
+		ImGui::Text("Effect loaded: %s", g_effect_found ? "yes" : "no");
+		if (c.warp.world_up)
+			ImGui::Text("Pitch guess: %.1f deg", g_pitch.radians() * 180 / ufw::PI);
+	}
+	ImGui::SeparatorText("Frame generation");
+	ImGui::TextWrapped("Stack this with AMD Fluid Motion Frames (Adrenalin: AMD Fluid Motion Frames) or another frame "
+	                   "generator that works on the finished picture: it then interpolates frames that are already "
+	                   "warped. See the README for details.");
+
+	if (changed)
+	{
+		{
+			std::lock_guard<std::mutex> lock(g_config_lock);
+			g_config = c;
+		}
+		save_config();
+	}
+}
+
+// Ctrl + toggle key: start or finish the calibration without opening the menu.
+static void on_present_keys(effect_runtime *runtime)
+{
+	const Config c = config();
+	if (c.toggle_key == 0 || !runtime->is_key_down(VK_CONTROL) || !runtime->is_key_pressed(c.toggle_key))
+		return;
+	const int64_t sum_x = g_mouse.at(g_mouse.newest()).sum_x;
+	if (!g_calibrator.running())
+	{
+		g_calibrator.begin(sum_x);
+		say("Universal Frame Warp: calibration started");
+		return;
+	}
+	const double counts = g_calibrator.end(sum_x);
+	if (counts > 0)
+	{
+		{
+			std::lock_guard<std::mutex> lock(g_config_lock);
+			g_config.warp.counts_per_360 = counts;
+		}
+		save_config();
+		say("Universal Frame Warp: calibrated, %.0f counts per 360 degrees", counts);
+	}
+	else
+		say("Universal Frame Warp: calibration discarded (too small a turn)");
+}
+
+static void on_reshade_present(effect_runtime *runtime)
+{
+	on_present_keys(runtime);
+}
+
+static void on_init_effect_runtime(effect_runtime *)
+{
+	load_config();
+}
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+{
+	switch (reason)
+	{
+	case DLL_PROCESS_ATTACH:
+		if (!reshade::register_addon(module))
+			return FALSE;
+		g_module = module;
+		load_config();
+		look_for_anticheat();
+		if (!g_anticheat.empty())
+		{
+			say("Universal Frame Warp: anti-cheat found (%s); nothing is hooked. Single-player games only.", g_anticheat.c_str());
+		}
+		else
+		{
+			// The real functions, before anything points at ours.
+			g_real_register = &RegisterRawInputDevices;
+			g_real_get_data = &GetRawInputData;
+			g_real_get_buffer = &GetRawInputBuffer;
+			g_real_get_proc = &GetProcAddress;
+			hook_modules();
+			start_mouse();
+		}
+		reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
+		reshade::register_event<reshade::addon_event::reshade_begin_effects>(on_begin_effects);
+		reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(on_reloaded_effects);
+		reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
+		reshade::register_event<reshade::addon_event::reshade_present>(on_reshade_present);
+		reshade::register_overlay("Universal Frame Warp", draw_overlay);
+		break;
+	case DLL_PROCESS_DETACH:
+		reshade::unregister_addon(module);
+		break;
+	}
+	return TRUE;
+}
