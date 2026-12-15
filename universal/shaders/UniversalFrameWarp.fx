@@ -22,7 +22,8 @@
 // x: yaw (radians, right positive), y: pitch (radians, up positive), z: 1 to warp, w: how far up the camera looks.
 uniform float4 UFW_Warp < hidden = true; >;
 // Set by the add-on every frame, for its own menu's controls (no initializer either, so that performance mode, which
-// fixes every setting with one, leaves it live): test turn (radians), show areas (1), zoom out (0: off), -.
+// fixes every setting with one, leaves it live): test turn (radians), show areas (1), zoom out (0: off), and how far the
+// mouse turned the camera between the previous frame and this one (radians; for finding the HUD and menus).
 uniform float4 UFW_Control < hidden = true; >;
 
 // --- The picture ------------------------------------------------------------------------------------------------
@@ -77,6 +78,20 @@ uniform float4 UFW_Hud1 < ui_type = "slider"; ui_min = 0.0; ui_max = 1.0; ui_lab
 uniform float4 UFW_Hud2 < ui_type = "slider"; ui_min = 0.0; ui_max = 1.0; ui_label = "Still area 3"; ui_category = "HUD"; > = float4(0.0, 0.0, 0.0, 0.0);
 uniform float4 UFW_Hud3 < ui_type = "slider"; ui_min = 0.0; ui_max = 1.0; ui_label = "Still area 4"; ui_category = "HUD"; > = float4(0.0, 0.0, 0.0, 0.0);
 
+uniform bool UFW_AutoHud <
+	ui_label = "Find the HUD by itself";
+	ui_tooltip = "While you turn, whatever stays put on screen (HUD, crosshair, subtitles) is kept still instead of warped.\n"
+	             "It learns within a few frames of turning; turn with Show still areas on to see it (green).";
+	ui_category = "HUD";
+> = true;
+
+uniform bool UFW_AutoMenu <
+	ui_label = "Hold off in menus and cutscenes";
+	ui_tooltip = "When the mouse moves but most of the picture does not turn with it (a menu, a map, a cutscene), nothing is\n"
+	             "warped until the picture turns with the mouse again.";
+	ui_category = "HUD";
+> = true;
+
 uniform bool UFW_ShowAreas <
 	ui_label = "Show still areas and uncovered edges";
 	ui_tooltip = "Tints still areas green and uncovered pixels red while warping. For setting up only.";
@@ -96,6 +111,23 @@ sampler UFW_HudMaskSampler { Texture = UFW_HudMaskTex; };
 #endif
 
 sampler UFW_Color { Texture = ReShade::BackBufferTex; AddressU = CLAMP; AddressV = CLAMP; };
+
+// For finding the HUD and menus: the previous frame as the game drew it, how sure each pixel is HUD (two copies, as
+// a pass cannot read what it writes), counts per block of the screen, and how sure it is that a menu shows.
+texture UFW_PrevTex { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA8; };
+sampler UFW_Prev { Texture = UFW_PrevTex; MinFilter = POINT; MagFilter = POINT; };
+texture UFW_HudATex { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = R8; };
+sampler UFW_HudA { Texture = UFW_HudATex; MinFilter = POINT; MagFilter = POINT; };
+texture UFW_HudBTex { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = R8; };
+sampler UFW_HudB { Texture = UFW_HudBTex; MinFilter = POINT; MagFilter = POINT; };
+#define UFW_BLOCKS_X 32
+#define UFW_BLOCKS_Y 18
+texture UFW_BlocksTex { Width = UFW_BLOCKS_X; Height = UFW_BLOCKS_Y; Format = RG16F; };
+sampler UFW_Blocks { Texture = UFW_BlocksTex; MinFilter = POINT; MagFilter = POINT; };
+texture UFW_MenuATex { Width = 1; Height = 1; Format = R16F; };
+sampler UFW_MenuA { Texture = UFW_MenuATex; MinFilter = POINT; MagFilter = POINT; };
+texture UFW_MenuBTex { Width = 1; Height = 1; Format = R16F; };
+sampler UFW_MenuB { Texture = UFW_MenuBTex; MinFilter = POINT; MagFilter = POINT; };
 
 // For the add-on's extra frames: each frame's linear depth (red) and how much of it stays still (green), shared with
 // the add-on's own layer along with the frame.
@@ -138,6 +170,125 @@ float ufw_in_rect(float2 uv, float4 r)
 	return (uv.x >= r.x && uv.x <= r.z && uv.y >= r.y && uv.y <= r.w) ? 1.0 : 0.0;
 }
 
+float3 ufw_fetch(float2 uv)
+{
+	return tex2Dlod(UFW_Color, float4(uv, 0, 0)).rgb;
+}
+
+// --- Finding the HUD and menus ----------------------------------------------------------------------------------
+// While the mouse turns the camera, almost every pixel of the world changes from one frame to the next. Pixels with
+// detail that stay the same are drawn over the world: the HUD. When most of them stay the same, the camera is not
+// following the mouse: a menu, a map or a cutscene.
+
+// How many pixels the camera turned by since the previous frame.
+float ufw_turn_px()
+{
+	return UFW_Control.w / (2.0 * ufw_lens().x) * BUFFER_WIDTH;
+}
+
+float ufw_luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+
+// x: 1 if this pixel has detail (an edge), y: 1 if it has detail and stayed the same since the previous frame.
+float2 ufw_same(float2 uv)
+{
+	uv = (floor(uv * BUFFER_SCREEN_SIZE) + 0.5) * BUFFER_PIXEL_SIZE; // (at a pixel's middle: the saved frame is read exactly)
+	const float3 now = tex2Dlod(UFW_Color, float4(uv, 0, 0)).rgb;
+	const float3 before = tex2Dlod(UFW_Prev, float4(uv, 0, 0)).rgb;
+	const float2 px = BUFFER_PIXEL_SIZE;
+	const float l = ufw_luma(now);
+	const float detail = max(max(abs(ufw_luma(ufw_fetch(uv + float2(px.x, 0))) - l), abs(ufw_luma(ufw_fetch(uv - float2(px.x, 0))) - l)),
+	                         max(abs(ufw_luma(ufw_fetch(uv + float2(0, px.y))) - l), abs(ufw_luma(ufw_fetch(uv - float2(0, px.y))) - l)));
+	const float change = max(max(abs(now.r - before.r), abs(now.g - before.g)), abs(now.b - before.b));
+	const float edge = detail > 0.06 ? 1.0 : 0.0;
+	return float2(edge, edge * (change < 0.02 ? 1.0 : 0.0));
+}
+
+bool ufw_turning() { return ufw_turn_px() > 4.0; }
+
+float PS_UniversalFrameWarpHud(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+{
+	const float old = tex2Dlod(UFW_HudA, float4(uv, 0, 0)).r;
+	if (!ufw_turning())
+		return old;
+	const float2 same = ufw_same(uv);
+	const float3 now = tex2Dlod(UFW_Color, float4(uv, 0, 0)).rgb;
+	const float3 before = tex2Dlod(UFW_Prev, float4(uv, 0, 0)).rgb;
+	const float change = max(max(abs(now.r - before.r), abs(now.g - before.g)), abs(now.b - before.b));
+	if (same.y > 0.5)
+		return saturate(old + 0.25); // sure after 4 frames of turning
+	if (change > 0.06)
+		return saturate(old - 0.5); // the world moved through here
+	return old;
+}
+
+float PS_UniversalFrameWarpHudCopy(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+{
+	return tex2Dlod(UFW_HudB, float4(uv, 0, 0)).r;
+}
+
+// Per block of the screen: pixels with detail, and of those the ones that stayed the same.
+float2 PS_UniversalFrameWarpBlocks(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+{
+	const float2 block = float2(1.0 / UFW_BLOCKS_X, 1.0 / UFW_BLOCKS_Y);
+	const float2 corner = floor(uv / block) * block;
+	float2 sum = 0.0;
+	[loop]
+	for (int y = 0; y < 8; y++)
+		[loop]
+		for (int x = 0; x < 8; x++)
+			sum += ufw_same(corner + (float2(x, y) + 0.5) / 8.0 * block);
+	return sum;
+}
+
+float PS_UniversalFrameWarpMenu(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+{
+	const float old = tex2Dlod(UFW_MenuA, float4(0.5, 0.5, 0, 0)).r;
+	if (!ufw_turning())
+		return old;
+	float2 sum = 0.0;
+	[loop]
+	for (int y = 0; y < UFW_BLOCKS_Y; y++)
+		[loop]
+		for (int x = 0; x < UFW_BLOCKS_X; x++)
+			sum += tex2Dlod(UFW_Blocks, float4((float2(x, y) + 0.5) / float2(UFW_BLOCKS_X, UFW_BLOCKS_Y), 0, 0)).rg;
+	if (sum.x < 64.0)
+		return old; // too little detail to tell (a dark scene)
+	const float same = sum.y / sum.x;
+	if (same > 0.7)
+		return saturate(old + 0.5); // a menu: sure after 2 frames
+	if (same < 0.4)
+		return saturate(old - 0.5); // the world turns with the mouse
+	return old;
+}
+
+float PS_UniversalFrameWarpMenuCopy(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+{
+	return tex2Dlod(UFW_MenuB, float4(0.5, 0.5, 0, 0)).r;
+}
+
+float4 PS_UniversalFrameWarpSave(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+{
+	return float4(tex2Dlod(UFW_Color, float4(uv, 0, 0)).rgb, 1.0);
+}
+
+// How sure this pixel is HUD: the most of its neighbours' (to take in the HUD's soft edges).
+float ufw_hud_found(float2 uv)
+{
+	const float2 px = BUFFER_PIXEL_SIZE * 1.5;
+	float hud = 0.0;
+	[unroll]
+	for (int y = -1; y <= 1; y++)
+		[unroll]
+		for (int x = -1; x <= 1; x++)
+			hud = max(hud, tex2Dlod(UFW_HudB, float4(uv + float2(x, y) * px, 0, 0)).r);
+	return hud >= 0.75 ? 1.0 : 0.0;
+}
+
+float ufw_menu()
+{
+	return tex2Dlod(UFW_MenuB, float4(0.5, 0.5, 0, 0)).r >= 0.5 ? 1.0 : 0.0;
+}
+
 // How much of this pixel stays where it is (HUD).
 float ufw_still(float2 uv)
 {
@@ -154,17 +305,16 @@ float ufw_still(float2 uv)
 #if UFW_HUD_MASK
 	still = max(still, tex2Dlod(UFW_HudMaskSampler, float4(uv, 0, 0)).r);
 #endif
+	if (UFW_AutoHud)
+		still = max(still, ufw_hud_found(uv));
+	if (UFW_AutoMenu)
+		still = max(still, ufw_menu());
 	return still;
 }
 
 bool ufw_near(float2 uv)
 {
 	return UFW_NearDepth > 0.0 && ReShade::GetLinearizedDepth(uv) < UFW_NearDepth;
-}
-
-float3 ufw_fetch(float2 uv)
-{
-	return tex2Dlod(UFW_Color, float4(uv, 0, 0)).rgb;
 }
 
 float2 PS_UniversalFrameWarpAux(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
@@ -272,6 +422,43 @@ technique UniversalFrameWarp <
 	             "Needs the UniversalFrameWarp add-on. Keep this effect at the bottom of the list.";
 >
 {
+	pass Hud
+	{
+		VertexShader = PostProcessVS;
+		PixelShader = PS_UniversalFrameWarpHud;
+		RenderTarget = UFW_HudBTex;
+	}
+	pass HudCopy
+	{
+		VertexShader = PostProcessVS;
+		PixelShader = PS_UniversalFrameWarpHudCopy;
+		RenderTarget = UFW_HudATex;
+	}
+	pass Blocks
+	{
+		VertexShader = PostProcessVS;
+		PixelShader = PS_UniversalFrameWarpBlocks;
+		RenderTarget = UFW_BlocksTex;
+	}
+	pass Menu
+	{
+		VertexShader = PostProcessVS;
+		PixelShader = PS_UniversalFrameWarpMenu;
+		RenderTarget = UFW_MenuBTex;
+	}
+	pass MenuCopy
+	{
+		VertexShader = PostProcessVS;
+		PixelShader = PS_UniversalFrameWarpMenuCopy;
+		RenderTarget = UFW_MenuATex;
+	}
+	// (Before the warp, which draws over the picture this keeps.)
+	pass Save
+	{
+		VertexShader = PostProcessVS;
+		PixelShader = PS_UniversalFrameWarpSave;
+		RenderTarget = UFW_PrevTex;
+	}
 	pass Aux
 	{
 		VertexShader = PostProcessVS;

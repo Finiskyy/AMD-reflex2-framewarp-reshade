@@ -61,7 +61,15 @@ Press **F10** to compare the warp on and off. The add-on pauses itself while the
 | Field of view, Field of view is | Effect | Must match the game. |
 | Uncovered edge, Edge blur | Effect | How to fill the strip at the screen's edge that the game never drew. |
 | Keep near things still | Effect | Excludes the first-person weapon (needs depth). |
+| Find the HUD by itself | Effect | On by default. While you turn, whatever stays put on screen (HUD, crosshair, subtitles) is kept still. It learns within a few frames of turning. |
+| Hold off in menus and cutscenes | Effect | On by default. When the mouse moves but most of the picture doesn't turn with it, nothing is warped until it does again. |
 | Keep the crosshair still, Still area 1–4 | Effect | Marks HUD areas that are not warped. |
+
+## The HUD and menus
+
+ReShade only sees the finished picture, with the HUD and menus already drawn into it, so a plain warp moves them too. The effect tells them apart from the world by watching the picture while the mouse turns the camera. Then nearly every pixel of the world changes from one frame to the next, so detailed pixels that stay the same are drawn over the world: the HUD. Those are kept still (**Find the HUD by itself**). When most of the picture stays the same while the mouse moves, the camera isn't following the mouse: a menu, a map, an inventory screen or a cutscene. Then nothing is warped until the picture turns with the mouse again (**Hold off in menus and cutscenes**). Both work with warped extra frames too.
+
+To see it, turn on **Show uncovered edges (red) and still areas (green)** and turn the camera for a moment: the HUD turns green, and in a menu the whole screen does. HUD that changes all the time, or that is see-through over a moving world, may not be found; mark it with a **Still area** instead.
 
 ## The game's own frame generation
 

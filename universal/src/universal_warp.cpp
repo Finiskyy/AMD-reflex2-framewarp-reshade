@@ -848,6 +848,17 @@ static void on_begin_effects(effect_runtime *runtime, command_list *, resource_v
 		g_pitch_report = rendered;
 		g_pitch_now.store(static_cast<float>(g_pitch.radians()));
 	}
+	// How far the mouse turned the camera since the previous frame: the effect finds the HUD and menus with it (what
+	// stays put while the camera turns).
+	static uint64_t prev_rendered = 0;
+	float turn_since = 0;
+	if (prev_rendered != 0 && rendered > prev_rendered && c.warp.counts_per_360 > 0)
+	{
+		const ufw::Report a = g_mouse.at(prev_rendered), b = g_mouse.at(rendered);
+		const double dx = static_cast<double>(b.sum_x - a.sum_x), dy = static_cast<double>(b.sum_y - a.sum_y) * c.warp.pitch_scale;
+		turn_since = static_cast<float>(std::sqrt(dx * dx + dy * dy) * 2 * ufw::PI / c.warp.counts_per_360);
+	}
+	prev_rendered = rendered;
 	g_rendered = rendered;
 	crash::first("frame: reading the effect's settings");
 	read_look(runtime);
@@ -904,7 +915,7 @@ static void on_begin_effects(effect_runtime *runtime, command_list *, resource_v
 		// The menu's own controls for checking it works (live in performance mode too).
 		if (const effect_uniform_variable control = UFW_RET(runtime, find_uniform_variable, EFFECT, "UFW_Control"); control != 0)
 		{
-			const float controls[4] = {static_cast<float>(c.test_deg * ufw::PI / 180), c.show_areas ? 1.f : 0.f, std::max(0.f, c.zoom), 0.f};
+			const float controls[4] = {static_cast<float>(c.test_deg * ufw::PI / 180), c.show_areas ? 1.f : 0.f, std::max(0.f, c.zoom), turn_since};
 			runtime->set_uniform_value_float(control, controls, 4);
 		}
 	}

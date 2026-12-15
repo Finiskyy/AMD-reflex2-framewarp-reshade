@@ -1,7 +1,9 @@
 // Runs UniversalFrameWarp.fx's warp pass, as ReShade generates it for D3D11 (fxcheck's dump, through for_wine.py), on
 // a real D3D11 implementation (under Wine), and checks its pixels: nothing changes with the warp off; the test turn
 // and the add-on's warp turn the picture exactly as warp_core.h's source_of() says; the uncovered edge turns red with
-// "show areas"; and zoom out shows the picture smaller inside an outline, sliding with a turn.
+// "show areas"; and zoom out shows the picture smaller inside an outline, sliding with a turn. Then all the passes in
+// order, over frames of a turning world with a HUD drawn over it: the HUD is found and kept still, and a picture that
+// stops turning with the mouse (a menu) is left alone, until the world turns again.
 //   effect_test.exe <fx_1920x1080_mask0_perf0.hlsl>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -106,6 +108,247 @@ static std::vector<float> run(Gpu &g, const Uniforms &u)
 }
 
 static const float *pixel(const std::vector<float> &out, UINT x, UINT y) { return &out[(size_t(y) * W + x) * 4]; }
+
+// --- All the passes, in order, as ReShade runs them ------------------------------------------------------------
+struct Pass
+{
+	ComPtr<ID3D11PixelShader> ps;
+	std::vector<std::pair<std::string, UINT>> textures; // the names the pass reads, and their slots
+	const char *target;                                 // a texture of the effect, or nullptr for the screen
+};
+
+struct Chain
+{
+	std::map<std::string, ComPtr<ID3D11Texture2D>> textures;
+	std::map<std::string, ComPtr<ID3D11ShaderResourceView>> views;
+	std::map<std::string, ComPtr<ID3D11RenderTargetView>> targets;
+	ComPtr<ID3D11Texture2D> picture;
+	ComPtr<ID3D11SamplerState> exact;
+	std::vector<Pass> passes;
+};
+
+static void add_texture(Gpu &g, Chain &c, const char *name, UINT w, UINT h, DXGI_FORMAT format)
+{
+	D3D11_TEXTURE2D_DESC desc = {w, h, 1, 1, format, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0};
+	g.device->CreateTexture2D(&desc, nullptr, &c.textures[name]);
+	g.device->CreateShaderResourceView(c.textures[name].Get(), nullptr, &c.views[name]);
+	g.device->CreateRenderTargetView(c.textures[name].Get(), nullptr, &c.targets[name]);
+	const float zero[4] = {0, 0, 0, 0};
+	g.context->ClearRenderTargetView(c.targets[name].Get(), zero);
+}
+
+static bool add_pass(Gpu &g, Chain &c, const std::string &source, const char *entry, const char *target)
+{
+	ComPtr<ID3DBlob> code, errors;
+	if (FAILED(D3DCompile(source.data(), source.size(), "effect", nullptr, nullptr, entry, "ps_5_0", 0, 0, &code, &errors)))
+	{
+		printf("FAIL: %s: %s\n", entry, errors ? (const char *)errors->GetBufferPointer() : "");
+		failures++;
+		return false;
+	}
+	Pass p;
+	p.target = target;
+	g.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &p.ps);
+	ComPtr<ID3D11ShaderReflection> r;
+	D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_ID3D11ShaderReflection, reinterpret_cast<void **>(r.GetAddressOf()));
+	D3D11_SHADER_DESC sd;
+	r->GetDesc(&sd);
+	for (UINT i = 0; i < sd.BoundResources; i++)
+	{
+		D3D11_SHADER_INPUT_BIND_DESC b;
+		r->GetResourceBindingDesc(i, &b);
+		if (b.Type == D3D_SIT_TEXTURE)
+			p.textures.emplace_back(b.Name, b.BindPoint);
+	}
+	c.passes.push_back(p);
+	return true;
+}
+
+// The effect's texture behind a sampler's name in the generated code (__V__UFW_HudB_t: the sampler UFW_HudB).
+static std::string texture_of(const std::string &name)
+{
+	static const std::map<std::string, std::string> of = {{"__V__UFW_Prev_t", "UFW_PrevTex"}, {"__V__UFW_HudA_t", "UFW_HudATex"},
+		{"__V__UFW_HudB_t", "UFW_HudBTex"}, {"__V__UFW_Blocks_t", "UFW_BlocksTex"}, {"__V__UFW_MenuA_t", "UFW_MenuATex"},
+		{"__V__UFW_MenuB_t", "UFW_MenuBTex"}};
+	const auto it = of.find(name);
+	return it != of.end() ? it->second : "";
+}
+
+// One frame: the picture, then every pass; returns what reaches the screen.
+static std::vector<float> run_chain(Gpu &g, Chain &c, const std::vector<float> &frame, const Uniforms &u)
+{
+	g.context->UpdateSubresource(c.picture.Get(), 0, nullptr, frame.data(), W * 16, 0);
+	std::vector<unsigned char> data(g.globals_size, 0);
+	auto put = [&](const char *name, const void *value, size_t size) {
+		const auto it = g.offsets.find(name);
+		if (it != g.offsets.end())
+			memcpy(&data[it->second], value, size);
+	};
+	const int on = 1;
+	put("V__UFW_Warp", u.warp, 16);
+	put("V__UFW_Control", u.control, 16);
+	put("V__UFW_FOV", &u.fov, 4);
+	put("V__UFW_FovAxis", &u.fov_axis, 4);
+	put("V__UFW_EdgeMode", &u.edge_mode, 4);
+	put("V__UFW_EdgeBlur", &u.edge_blur, 4);
+	put("V__UFW_AutoHud", &on, 4);
+	put("V__UFW_AutoMenu", &on, 4);
+	g.context->UpdateSubresource(g.globals.Get(), 0, nullptr, data.data(), 0, 0);
+	g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	g.context->RSSetState(g.no_culling.Get());
+	g.context->VSSetShader(g.vs.Get(), nullptr, 0);
+	ID3D11Buffer *cb = g.globals.Get();
+	g.context->VSSetConstantBuffers(g.globals_slot, 1, &cb);
+	g.context->PSSetConstantBuffers(g.globals_slot, 1, &cb);
+	ID3D11SamplerState *samplers[2] = {g.sampler.Get(), c.exact.Get()};
+	g.context->PSSetSamplers(0, 2, samplers);
+	for (const Pass &p : c.passes)
+	{
+		ID3D11ShaderResourceView *none[16] = {};
+		g.context->PSSetShaderResources(0, 16, none);
+		ID3D11RenderTargetView *rtv = p.target != nullptr ? c.targets[p.target].Get() : g.rtv.Get();
+		D3D11_TEXTURE2D_DESC td;
+		(p.target != nullptr ? c.textures[p.target].Get() : g.target.Get())->GetDesc(&td);
+		g.context->OMSetRenderTargets(1, &rtv, nullptr);
+		D3D11_VIEWPORT vp = {0, 0, float(td.Width), float(td.Height), 0, 1};
+		g.context->RSSetViewports(1, &vp);
+		for (const auto &[name, slot] : p.textures)
+		{
+			ID3D11ShaderResourceView *view = name.find("Depth") != std::string::npos ? g.depth.Get() : g.picture.Get();
+			if (const std::string t = texture_of(name); !t.empty())
+				view = c.views[t].Get();
+			g.context->PSSetShaderResources(slot, 1, &view);
+		}
+		g.context->PSSetShader(p.ps.Get(), nullptr, 0);
+		g.context->Draw(3, 0);
+	}
+	ID3D11RenderTargetView *none_rtv = nullptr;
+	g.context->OMSetRenderTargets(1, &none_rtv, nullptr);
+	g.context->CopyResource(g.readback.Get(), g.target.Get());
+	std::vector<float> out(size_t(W) * H * 4);
+	D3D11_MAPPED_SUBRESOURCE map;
+	if (SUCCEEDED(g.context->Map(g.readback.Get(), 0, D3D11_MAP_READ, 0, &map)))
+	{
+		for (UINT y = 0; y < H; y++)
+			memcpy(&out[size_t(y) * W * 4], static_cast<const char *>(map.pData) + size_t(y) * map.RowPitch, W * 16);
+		g.context->Unmap(g.readback.Get(), 0);
+	}
+	return out;
+}
+
+// A world with detail everywhere (blocks of 8 pixels, each its own grey), shifted left by `shift` pixels as the camera
+// turns right, with a HUD box (its own pattern, fixed on the screen) at x 100..400, y 850..1000.
+static const UINT HUD_X0 = 100, HUD_X1 = 400, HUD_Y0 = 850, HUD_Y1 = 1000;
+static std::vector<float> world(int shift, bool hud)
+{
+	auto grey = [](unsigned a, unsigned b, unsigned salt) {
+		unsigned h = a * 73856093u ^ b * 19349663u ^ salt * 83492791u;
+		h ^= h >> 13;
+		h *= 0x5bd1e995u;
+		h ^= h >> 15;
+		return 0.1f + 0.8f * float(h & 1023) / 1023.f;
+	};
+	std::vector<float> f(size_t(W) * H * 4);
+	for (UINT y = 0; y < H; y++)
+		for (UINT x = 0; x < W; x++)
+		{
+			float *p = &f[(size_t(y) * W + x) * 4];
+			float v = grey(unsigned(int(x) + shift + 100000) / 8, y / 8, 1);
+			if (hud && x >= HUD_X0 && x < HUD_X1 && y >= HUD_Y0 && y < HUD_Y1)
+				v = grey(x / 4, y / 4, 2);
+			p[0] = p[1] = p[2] = v;
+			p[3] = 1;
+		}
+	return f;
+}
+
+static void finding_hud_and_menus(Gpu &g, const std::string &source, double tan_x)
+{
+	Chain c;
+	D3D11_TEXTURE2D_DESC desc = {W, H, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+	g.device->CreateTexture2D(&desc, nullptr, &c.picture);
+	ComPtr<ID3D11ShaderResourceView> picture_view;
+	g.device->CreateShaderResourceView(c.picture.Get(), nullptr, &picture_view);
+	g.picture = picture_view;
+	D3D11_SAMPLER_DESC sd = {};
+	sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+	sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+	sd.MaxLOD = D3D11_FLOAT32_MAX;
+	g.device->CreateSamplerState(&sd, &c.exact);
+	add_texture(g, c, "UFW_PrevTex", W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+	add_texture(g, c, "UFW_HudATex", W, H, DXGI_FORMAT_R8_UNORM);
+	add_texture(g, c, "UFW_HudBTex", W, H, DXGI_FORMAT_R8_UNORM);
+	add_texture(g, c, "UFW_BlocksTex", 32, 18, DXGI_FORMAT_R16G16_FLOAT);
+	add_texture(g, c, "UFW_MenuATex", 1, 1, DXGI_FORMAT_R16_FLOAT);
+	add_texture(g, c, "UFW_MenuBTex", 1, 1, DXGI_FORMAT_R16_FLOAT);
+	add_texture(g, c, "UFW_AuxTex", W, H, DXGI_FORMAT_R16G16_FLOAT);
+	const std::pair<const char *, const char *> passes[] = {{"F__PS_UniversalFrameWarpHud", "UFW_HudBTex"},
+		{"F__PS_UniversalFrameWarpHudCopy", "UFW_HudATex"}, {"F__PS_UniversalFrameWarpBlocks", "UFW_BlocksTex"},
+		{"F__PS_UniversalFrameWarpMenu", "UFW_MenuBTex"}, {"F__PS_UniversalFrameWarpMenuCopy", "UFW_MenuATex"},
+		{"F__PS_UniversalFrameWarpSave", "UFW_PrevTex"}, {"F__PS_UniversalFrameWarpAux", "UFW_AuxTex"}, {"F__PS_UniversalFrameWarp", nullptr}};
+	for (const auto &[entry, target] : passes)
+		if (!add_pass(g, c, source, entry, target))
+			return;
+
+	// Each frame, the camera turns by 20 pixels' worth.
+	const float step_px = 20;
+	const float turn = float(step_px * 2 * tan_x / W);
+	Uniforms u;
+	u.edge_mode = 0;
+	u.control[3] = turn;
+	// The warp turns by 3 degrees: enough to move the world, which the HUD must not follow.
+	u.warp[0] = float(3 * ufw::PI / 180);
+	u.warp[2] = 1;
+	auto moved = [&](const std::vector<float> &in, const std::vector<float> &out, UINT x0, UINT x1, UINT y0, UINT y1) {
+		int changed = 0, all = 0;
+		for (UINT y = y0; y < y1; y += 3)
+			for (UINT x = x0; x < x1; x += 3)
+			{
+				all++;
+				changed += std::fabs(pixel(out, x, y)[0] - pixel(in, x, y)[0]) > 1e-3;
+			}
+		return all > 0 ? double(changed) / all : 0.0;
+	};
+	// (The HUD box, less a few pixels at its border, where the found area's soft edge lies.)
+	const UINT hx0 = HUD_X0 + 4, hx1 = HUD_X1 - 4, hy0 = HUD_Y0 + 4, hy1 = HUD_Y1 - 4;
+
+	// 1. Turning: after a few frames, the HUD stays still and the world is warped.
+	int shift = 0;
+	std::vector<float> frame, out;
+	for (int i = 0; i < 8; i++)
+	{
+		shift += int(step_px);
+		frame = world(shift, true);
+		out = run_chain(g, c, frame, u);
+	}
+	const double hud_moved = moved(frame, out, hx0, hx1, hy0, hy1), world_moved = moved(frame, out, 600, 1800, 100, 800);
+	CHECK(hud_moved < 0.02 && world_moved > 0.8, "turning with a HUD: %.0f%% of the HUD moved (want none), %.0f%% of the world (want most)",
+		hud_moved * 100, world_moved * 100);
+	if (hud_moved < 0.02 && world_moved > 0.8)
+		printf("ok: turning, the HUD is found and kept still (%.1f%% moved) while the world is warped (%.0f%% moved)\n", hud_moved * 100,
+			world_moved * 100);
+
+	// 2. A menu: the mouse moves but the picture stays the same. Within a few frames nothing is warped.
+	for (int i = 0; i < 4; i++)
+		out = run_chain(g, c, frame, u);
+	const double menu_moved = moved(frame, out, 0, W, 0, H);
+	CHECK(menu_moved < 0.01, "in a menu, %.1f%% of the picture still moved", menu_moved * 100);
+	if (menu_moved < 0.01)
+		printf("ok: the mouse moves but the picture does not turn (a menu): left as it is (%.2f%% moved)\n", menu_moved * 100);
+
+	// 3. Back in the game: the world turns again and the warp comes back.
+	for (int i = 0; i < 4; i++)
+	{
+		shift += int(step_px);
+		frame = world(shift, true);
+		out = run_chain(g, c, frame, u);
+	}
+	const double back_world = moved(frame, out, 600, 1800, 100, 800), back_hud = moved(frame, out, hx0, hx1, hy0, hy1);
+	CHECK(back_world > 0.8 && back_hud < 0.02, "back from the menu: %.0f%% of the world warped (want most), %.0f%% of the HUD (want none)",
+		back_world * 100, back_hud * 100);
+	if (back_world > 0.8 && back_hud < 0.02)
+		printf("ok: back in the game, the warp returns (%.0f%% of the world moved, the HUD still)\n", back_world * 100);
+}
 
 int main(int argc, char **argv)
 {
@@ -317,6 +560,8 @@ int main(int argc, char **argv)
 		if (turned_left >= 0 && std::fabs(turned_left - expected) < 6)
 			printf("ok: zoomed out and turned 4 deg: the picture slides left (outline from x=%.0f to x=%.0f)\n", left, turned_left);
 	}
+
+	finding_hud_and_menus(g, source, tan_x);
 
 	printf(failures == 0 ? "effect: all checks passed\n" : "effect: %d failure(s)\n", failures);
 	return failures == 0 ? 0 : 1;
