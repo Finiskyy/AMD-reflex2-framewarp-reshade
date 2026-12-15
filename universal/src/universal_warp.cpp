@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "extra_frames.h"
+#include "msvc_abi.h"
 #include "warp_core.h"
 
 using namespace reshade::api;
@@ -619,11 +620,11 @@ static void read_look(effect_runtime *runtime)
 	Config c = config();
 	const Config before = c;
 	const auto get_float = [runtime](const char *name, float &value) {
-		if (const effect_uniform_variable v = runtime->find_uniform_variable(EFFECT, name); v != 0)
+		if (const effect_uniform_variable v = UFW_RET(runtime, find_uniform_variable, EFFECT, name); v != 0)
 			runtime->get_uniform_value_float(v, &value, 1);
 	};
 	const auto get_int = [runtime](const char *name, int &value) {
-		if (const effect_uniform_variable v = runtime->find_uniform_variable(EFFECT, name); v != 0)
+		if (const effect_uniform_variable v = UFW_RET(runtime, find_uniform_variable, EFFECT, name); v != 0)
 		{
 			int32_t got = value;
 			runtime->get_uniform_value_int(v, &got, 1);
@@ -635,7 +636,7 @@ static void read_look(effect_runtime *runtime)
 	get_int("UFW_EdgeMode", c.look.edge_mode);
 	get_float("UFW_EdgeBlur", c.look.edge_blur);
 	get_float("UFW_NearDepth", c.look.near_depth);
-	if (const effect_uniform_variable v = runtime->find_uniform_variable(EFFECT, "UFW_ShowAreas"); v != 0)
+	if (const effect_uniform_variable v = UFW_RET(runtime, find_uniform_variable, EFFECT, "UFW_ShowAreas"); v != 0)
 		runtime->get_uniform_value_bool(v, &c.look.show_areas, 1);
 	uint32_t width = 16, height = 9;
 	runtime->get_screenshot_width_and_height(&width, &height);
@@ -703,7 +704,7 @@ static void on_begin_effects(effect_runtime *runtime, command_list *, resource_v
 	g_rendered = rendered;
 	read_look(runtime);
 
-	const effect_uniform_variable warp = runtime->find_uniform_variable(EFFECT, "UFW_Warp");
+	const effect_uniform_variable warp = UFW_RET(runtime, find_uniform_variable, EFFECT, "UFW_Warp");
 	g_effect_found = warp != 0;
 
 	const char *why = nullptr;
@@ -753,12 +754,12 @@ static void on_finish_effects(effect_runtime *runtime, command_list *cmd, resour
 	options.active = g_warp_allowed;
 	resource aux = {};
 	if (options.wanted)
-		if (const effect_texture_variable texture = runtime->find_texture_variable(EFFECT, "UFW_AuxTex"); texture != 0)
+		if (const effect_texture_variable texture = UFW_RET(runtime, find_texture_variable, EFFECT, "UFW_AuxTex"); texture != 0)
 		{
 			resource_view srv = {}, srv_srgb = {};
 			runtime->get_texture_binding(texture, &srv, &srv_srgb);
 			if (srv.handle != 0)
-				aux = runtime->get_device()->get_resource_from_view(srv);
+				aux = UFW_RET(runtime->get_device(), get_resource_from_view, srv);
 		}
 	extra::on_finish_effects(runtime, cmd, rtv, aux, g_rendered, c.look, options);
 }
@@ -776,7 +777,7 @@ static void on_destroy_effect_runtime(effect_runtime *runtime)
 static void on_reloaded_effects(effect_runtime *runtime)
 {
 	// Make sure the effect is on and stays last, and say so if it is missing.
-	const effect_technique technique = runtime->find_technique(EFFECT, "UniversalFrameWarp");
+	const effect_technique technique = UFW_RET(runtime, find_technique, EFFECT, "UniversalFrameWarp");
 	if (technique == 0)
 		say("Universal Frame Warp: UniversalFrameWarp.fx was not found among the effects; copy it to reshade-shaders\\Shaders");
 }

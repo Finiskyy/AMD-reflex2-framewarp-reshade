@@ -12,6 +12,8 @@
 
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
+#include <utility>
 #include <map>
 #include <string>
 
@@ -65,6 +67,9 @@ static F *event(addon_event ev, int index = 0)
 struct D3D9Device : stub_device
 {
 	device_api get_api() const override { return device_api::d3d9; }
+	resource get_resource_from_view(resource_view view) const override { return {view.handle + 1}; }
+	resource_desc get_resource_desc(resource) const override { return resource_desc(16, 16, 1, 1, format::r8g8b8a8_unorm, 1, memory_heap::default_, resource_usage::render_target); }
+	resource_view_desc get_resource_view_desc(resource_view) const override { return resource_view_desc(format::r8g8b8a8_unorm); }
 };
 
 // The effect runtime: the effect's uniforms (the warp it is handed is kept), keys, the screen.
@@ -122,11 +127,55 @@ struct Runtime : stub_effect_runtime
 		*w = 2560;
 		*h = 1440;
 	}
+	resource get_back_buffer(uint32_t index) override { return {100 + index}; }
 	device *get_device() override { return &dev; }
 	void *get_hwnd() const override { return window; }
 };
 
 static Runtime g_runtime;
+
+// --- The Microsoft ABI -----------------------------------------------------------------------------------------------
+// ReShade is built with MSVC, which passes a member function's struct result differently from MinGW. The stand-in's
+// functions that return a struct are replaced, in copies of the stand-in runtime's and device's vtables, with
+// functions compiled with the Microsoft ABI (msvc_host.cpp), which answer through harness_answer.
+
+static_assert(sizeof(resource_desc) == 48 && sizeof(resource_view_desc) == 24, "update the sizes in msvc_host.cpp");
+extern "C" void *msvc_method(int which);
+extern "C" void harness_answer(int which, void *self, void *out, uint64_t a, uint64_t b)
+{
+	auto *rt = static_cast<Runtime *>(static_cast<effect_runtime *>(self));
+	auto *dev = static_cast<D3D9Device *>(static_cast<device *>(self));
+	const char *sa = reinterpret_cast<const char *>(a), *sb = reinterpret_cast<const char *>(b);
+	switch (which)
+	{
+	case 0: *static_cast<effect_uniform_variable *>(out) = rt->Runtime::find_uniform_variable(sa, sb); break;
+	case 1: *static_cast<effect_texture_variable *>(out) = rt->Runtime::find_texture_variable(sa, sb); break;
+	case 2: *static_cast<effect_technique *>(out) = rt->Runtime::find_technique(sa, sb); break;
+	case 3: *static_cast<resource *>(out) = rt->Runtime::get_back_buffer(static_cast<uint32_t>(a)); break;
+	case 4: *static_cast<resource *>(out) = dev->D3D9Device::get_resource_from_view(resource_view {a}); break;
+	case 5: *static_cast<resource_desc *>(out) = dev->D3D9Device::get_resource_desc(resource {a}); break;
+	case 6: *static_cast<resource_view_desc *>(out) = dev->D3D9Device::get_resource_view_desc(resource_view {a}); break;
+	}
+}
+
+// Itanium-ABI (MinGW) pointer to a virtual member function: 1 + the slot's byte offset.
+template <class M>
+static int gcc_slot(M m)
+{
+	uintptr_t raw[2];
+	memcpy(raw, &m, sizeof(raw));
+	return static_cast<int>((raw[0] - 1) / sizeof(void *));
+}
+
+static int use_msvc_abi(void *object, int count, std::initializer_list<std::pair<int, int>> slots)
+{
+	void **copy = new void *[count];
+	memcpy(copy, *static_cast<void ***>(object), count * sizeof(void *));
+	for (auto [slot, which] : slots)
+		copy[slot] = msvc_method(which);
+	*static_cast<void ***>(object) = copy;
+	return static_cast<int>(slots.size());
+}
 
 static void frame()
 {
@@ -253,6 +302,21 @@ int main(int argc, char **argv)
 	// read and shown in the same frame, and the cursor ignored (Wine shows one).
 	FakeSetConfig("UniversalFrameWarp", "FrameLag", "0");
 	FakeSetConfig("UniversalFrameWarp", "OnlyWhenCursorHidden", "0");
+
+	// 0. The stand-in ReShade's struct-returning functions use the Microsoft ABI. (The slots, counted from ReShade's
+	// headers in declaration order, are checked against MinGW's own layout first.)
+	{
+		namespace rs = slot_stub_effect_runtime;
+		namespace ds = slot_stub_device;
+		CHECK(gcc_slot(&effect_runtime::find_uniform_variable) == rs::find_uniform_variable && gcc_slot(&effect_runtime::find_technique) == rs::find_technique &&
+			gcc_slot(&effect_runtime::get_back_buffer) == rs::get_back_buffer && gcc_slot(&device::get_resource_desc) == ds::get_resource_desc &&
+			gcc_slot(&device::get_resource_view_desc) == ds::get_resource_view_desc, "vtable slots differ from the declaration order");
+		int n = use_msvc_abi(static_cast<effect_runtime *>(&g_runtime), rs::count,
+			{{rs::find_uniform_variable, 0}, {rs::find_texture_variable, 1}, {rs::find_technique, 2}, {rs::get_back_buffer, 3}});
+		n += use_msvc_abi(static_cast<device *>(&g_runtime.dev), ds::count,
+			{{ds::get_resource_from_view, 4}, {ds::get_resource_desc, 5}, {ds::get_resource_view_desc, 6}});
+		OK("the stand-in ReShade returns structs the Microsoft way (%d functions)", n);
+	}
 
 	void *before[3];
 	const char *names[3] = {"RegisterRawInputDevices", "GetRawInputData", "GetRawInputBuffer"};

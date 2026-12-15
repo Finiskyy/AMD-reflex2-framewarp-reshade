@@ -12,6 +12,7 @@
 #define ImTextureID ImU64
 #include <imgui.h>
 #include "extra_frames.h"
+#include "msvc_abi.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -365,8 +366,8 @@ void on_finish_effects(effect_runtime *runtime, command_list *cmd, resource_view
 	}
 
 	device *const dev = g_game.dev;
-	const resource back = dev->get_resource_from_view(rtv);
-	const resource_desc desc = dev->get_resource_desc(back);
+	const resource back = UFW_RET(dev, get_resource_from_view, rtv);
+	const resource_desc desc = UFW_RET(dev, get_resource_desc, back);
 	if (desc.texture.samples > 1 || !supported_color(desc.texture.format))
 	{
 		set_status("not available: the game's picture format (%u, %u samples) is not supported", static_cast<unsigned>(desc.texture.format),
@@ -376,7 +377,7 @@ void on_finish_effects(effect_runtime *runtime, command_list *cmd, resource_view
 	resource_desc aux_desc = {};
 	const bool with_aux = aux.handle != 0;
 	if (with_aux)
-		aux_desc = dev->get_resource_desc(aux);
+		aux_desc = UFW_RET(dev, get_resource_desc, aux);
 	if (desc.texture.width != g_game.width || desc.texture.height != g_game.height || format_to_typeless(desc.texture.format) != format_to_typeless(g_game.color_format) ||
 		with_aux != g_game.has_aux || (with_aux && aux_desc.texture.format != g_game.aux_format))
 	{

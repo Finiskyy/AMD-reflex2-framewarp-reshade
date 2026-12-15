@@ -50,7 +50,10 @@ echo "== add-on (MinGW-w64)"
 # ReShade's headers include <Windows.h>; MinGW's is <windows.h>.
 mkdir -p "$out/shim"
 echo '#include <windows.h>' > "$out/shim/Windows.h"
-x86_64-w64-mingw32-g++ -std=c++20 -O2 -shared -Wall -Wno-attributes -Wno-unused-parameter \
+# ReShade and Direct3D are built with MSVC, which returns a member function's struct result through a pointer passed
+# after `this`; GCC doesn't. WIDL_EXPLICIT_AGGREGATE_RETURNS makes MinGW's Direct3D headers call those COM methods the
+# MSVC way (such as ID3D12Device::GetAdapterLuid); src/msvc_abi.h does the same for ReShade's methods.
+x86_64-w64-mingw32-g++ -std=c++20 -O2 -shared -Wall -Wno-attributes -Wno-unused-parameter -DWIDL_EXPLICIT_AGGREGATE_RETURNS \
 	-isystem "$out/shim" -isystem "$deps/reshade-src/include" -isystem "$deps/imgui" \
 	"$here/src/universal_warp.cpp" "$here/src/extra_frames.cpp" -o "$out/UniversalFrameWarp.addon64" -static -lpsapi -ld3d11 -ldxgi
 echo "Built $out/UniversalFrameWarp.addon64"

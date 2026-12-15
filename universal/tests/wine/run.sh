@@ -4,7 +4,7 @@
 #   2. the effect's HLSL (as ReShade generates it for D3D11) through D3DCompile;
 #   3. the real add-on loaded into a stand-in game with a stand-in ReShade (harness.cpp), and again with a stand-in
 #      anti-cheat loaded.
-# Needs: wine (64-bit), Xvfb, python3, x86_64-w64-mingw32-g++.
+# Needs: wine (64-bit), Xvfb, python3, x86_64-w64-mingw32-g++, clang.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 uni="$here/../.."
@@ -21,7 +21,8 @@ $CXX "$here/layer_test.cpp" -o "$out/layer_test.exe" -ld3d11 -ld3dcompiler
 $CXX "$here/hlsl_compile.cpp" -o "$out/hlsl_compile.exe" -ld3dcompiler
 python3 "$here/gen_mock.py" "$deps/reshade-src/include" "$out/stub_runtime.h" find_uniform_variable set_uniform_value_float \
 	get_uniform_value_float get_uniform_value_int get_uniform_value_bool find_texture_variable find_technique is_key_down \
-	is_key_pressed get_screenshot_width_and_height get_device get_hwnd get_api
+	is_key_pressed get_screenshot_width_and_height get_device get_hwnd get_api get_back_buffer get_resource_from_view \
+	get_resource_desc get_resource_view_desc
 src="$deps/reshade-src/source"
 # (ReShade's own Dear ImGui function table, compiled as ReShade compiles it.)
 $CXX -c -DImTextureID=ImU64 -DRESHADE_API_LIBRARY_EXPORT -DRESHADE_GUI=1 -DRESHADE_ADDON=1 $inc -I "$src" \
@@ -30,7 +31,10 @@ rm -f "$out/fake_reshade.dll"
 $CXX -shared -DImTextureID=ImU64 $inc "$here/fake_reshade.cpp" "$here/fake_imgui.cpp" "$out/imgui_table.o" \
 	"$deps/imgui/imgui.cpp" "$deps/imgui/imgui_draw.cpp" "$deps/imgui/imgui_widgets.cpp" "$deps/imgui/imgui_tables.cpp" \
 	-o "$out/fake_reshade.dll"
-$CXX $inc -I "$out" "$here/harness.cpp" -o "$out/harness.exe"
+# (The stand-in ReShade's struct-returning functions, with the Microsoft ABI that the real, MSVC-built ReShade uses.)
+clang++ --target=x86_64-pc-windows-msvc -std=c++20 -O1 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector \
+	-c "$here/msvc_host.cpp" -o "$out/msvc_host.o"
+$CXX $inc -I "$out" "$here/harness.cpp" "$out/msvc_host.o" -o "$out/harness.exe"
 $CXX -shared "$here/anticheat_stub.cpp" -o "$out/EasyAntiCheat_x64.dll"
 cp "$uni/build/UniversalFrameWarp.addon64" "$out/"
 

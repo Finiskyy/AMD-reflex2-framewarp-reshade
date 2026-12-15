@@ -99,7 +99,7 @@ Windows (Visual Studio 2022 or newer with the C++ workload, and Git):
 universal\build.bat
 ```
 
-Linux (cross-compiles with MinGW-w64 and runs the offline checks: core tests, the effect through ReShade's own FX compiler for HLSL and SPIR-V, and the extra frames layer's HLSL through glslang if it's installed):
+Linux (cross-compiles with MinGW-w64; calls into ReShade and Direct3D that return a struct go through `src/msvc_abi.h` or MinGW's `WIDL_EXPLICIT_AGGREGATE_RETURNS`, because MSVC and GCC return those differently) and runs the offline checks: core tests, the effect through ReShade's own FX compiler for HLSL and SPIR-V, and the extra frames layer's HLSL through glslang if it's installed:
 
 ```bash
 universal/build.sh
@@ -113,7 +113,7 @@ After `build.sh`, `universal/tests/wine/run.sh` runs the Windows build under Win
 
 1. **Extra frames shader:** compiled with D3DCompile and run on D3D11. Every output pixel is checked against the projection the core tests check, for seven turns (world-up yaw included), all edge modes, HUD still areas, near pixels and the off state.
 2. **The effect:** the HLSL that ReShade's code generator emits for D3D11 is compiled with D3DCompile (5 variants, 3 shaders each). `for_wine.py` first rewrites three things Wine's compiler can't handle, without changing their meaning.
-3. **The add-on itself:** `UniversalFrameWarp.addon64` is loaded into a stand-in game window, with `fake_reshade.dll` standing in for ReShade. The harness checks registration, the raw input takeover, and that the game receives injected mouse movement unchanged. It also checks the exact warp handed to the effect, frame lag, F10, the ReShade menu pause, the add-on's own menu drawn in a real Dear ImGui context, extra frames refusing a D3D9 device, and unloading. A second run loads a stand-in `EasyAntiCheat_x64.dll` first and checks that nothing is hooked.
+3. **The add-on itself:** `UniversalFrameWarp.addon64` is loaded into a stand-in game window, with `fake_reshade.dll` standing in for ReShade. The harness checks registration, the raw input takeover, and that the game receives injected mouse movement unchanged. It also checks the exact warp handed to the effect, frame lag, F10, the ReShade menu pause, the add-on's own menu drawn in a real Dear ImGui context, extra frames refusing a D3D9 device, and unloading. A second run loads a stand-in `EasyAntiCheat_x64.dll` first and checks that nothing is hooked. The stand-in's functions that return a struct are compiled by clang with the Microsoft ABI, as ReShade is built with MSVC. The 0.1.0 test build (built before this check existed) crashes there on its first frame, as it crashed in games.
 
 Not covered under Wine: the extra frames layer's shared textures, fences and presentation (Wine's D3D11 doesn't implement shared fences), and games that read the mouse with `GetRawInputBuffer`.
 
