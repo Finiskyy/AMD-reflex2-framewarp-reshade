@@ -21,7 +21,9 @@
 #include <imgui.h>
 #include <reshade.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -616,6 +618,36 @@ static uint64_t g_last_scan_us = 0;
 static bool g_waiting_for_key = false;
 // For the extra frames: the report the frame in hand was simulated with, whether the warp may run, and the pitch guess.
 static uint64_t g_rendered = 0;
+
+// What the warp did while playing, by the second: the menu shows the last second before it was opened (with the
+// menu open, the warp pauses).
+struct Recent
+{
+	int frames = 0, warped = 0;
+	double most_deg = 0;
+	const char *why = "";
+};
+static Recent g_this_second, g_last_second;
+static uint64_t g_second_start_us = 0;
+
+static void count_frame(uint64_t now)
+{
+	Recent &r = g_this_second;
+	r.frames++;
+	const double deg = (std::fabs(g_last_warp.yaw) + std::fabs(g_last_warp.pitch)) * 180 / ufw::PI;
+	if (g_last_active && deg > 0.005)
+	{
+		r.warped++;
+		r.most_deg = std::max(r.most_deg, deg);
+	}
+	r.why = g_why_off;
+	if (now - g_second_start_us >= 1000000)
+	{
+		g_last_second = r;
+		r = Recent{};
+		g_second_start_us = now;
+	}
+}
 static bool g_warp_allowed = false;
 static std::atomic<float> g_pitch_now{0};
 
@@ -765,6 +797,8 @@ static void on_begin_effects(effect_runtime *runtime, command_list *, resource_v
 		crash::first("frame: handing the warp to the effect");
 		runtime->set_uniform_value_float(warp, values, 4);
 	}
+	if (!g_overlay_open)
+		count_frame(now);
 	crash::first("frame: begin effects done");
 }
 
@@ -850,11 +884,49 @@ static void draw_overlay(effect_runtime *runtime)
 	changed |= ImGui::Checkbox("Frame warp", &c.enabled);
 	ImGui::SameLine();
 	ImGui::TextDisabled("(%s toggles)", key_name(c.toggle_key));
-	if (g_last_active)
-		ImGui::TextColored(ImVec4(0.4f, 1, 0.4f, 1), "Warping: %+.2f deg across, %+.2f deg up", g_last_warp.yaw * 180 / ufw::PI,
-			g_last_warp.pitch * 180 / ufw::PI);
-	else
-		ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Not warping: %s", g_why_off);
+	// (The warp pauses while this menu is open: what it did in the last second of play before it was opened.)
+	{
+		const Recent r = g_last_second.frames > 0 ? g_last_second : g_this_second;
+		if (r.frames == 0)
+			ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "No frames played yet.");
+		else if (r.warped > 0)
+			ImGui::TextColored(ImVec4(0.4f, 1, 0.4f, 1), "Working: warped %d of %d frames in the last second before this menu opened (up to %.2f deg)",
+				r.warped, r.frames, r.most_deg);
+		else if (r.why[0] == 0)
+			ImGui::TextColored(ImVec4(0.4f, 1, 0.4f, 1), "Ready: nothing to warp in the last second before this menu opened (the mouse was still)");
+		else
+			ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Not warping before this menu opened: %s", r.why);
+	}
+
+	// Seeing it work.
+	if (ImGui::CollapsingHeader("Check it's working", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		if (const effect_uniform_variable v = UFW_RET(runtime, find_uniform_variable, EFFECT, "UFW_ShowAreas"); v != 0)
+		{
+			bool show = false;
+			runtime->get_uniform_value_bool(v, &show, 1);
+			if (ImGui::Checkbox("Show uncovered edges (red) and still areas (green)", &show))
+				runtime->set_uniform_value_bool(v, &show, 1);
+			ImGui::TextWrapped("Close this menu and flick the mouse: red strips flashing at the screen's edges are the part of the picture "
+				"the game had not drawn yet, revealed by the warp. Turn it off to play.");
+		}
+		if (const effect_uniform_variable v = UFW_RET(runtime, find_uniform_variable, EFFECT, "UFW_TestYaw"); v != 0)
+		{
+			float test = 0;
+			runtime->get_uniform_value_float(v, &test, 1);
+			if (ImGui::SliderFloat("Test turn (degrees)", &test, -10, 10, "%.1f"))
+				runtime->set_uniform_value_float(v, &test, 1);
+			ImGui::SameLine();
+			if (ImGui::Button("Reset"))
+			{
+				test = 0;
+				runtime->set_uniform_value_float(v, &test, 1);
+			}
+			ImGui::TextWrapped("Turns the picture by a fixed amount, even with this menu open, to see that the effect runs. Leave it at 0 to play.");
+		}
+		if (!g_effect_found)
+			ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "UniversalFrameWarp.fx is not loaded: tick it in the Home tab, at the bottom of the list.");
+	}
 
 	// Calibration.
 	ImGui::SeparatorText("Calibration (once per game and sensitivity)");

@@ -32,6 +32,8 @@ It doesn't need `nvngx_latewarp.dll`, DLSS, Streamline or any game-specific code
 4. **Keep the HUD still.** Use **Keep the crosshair still** for a crosshair drawn into the picture. Mark a minimap or health bar with **Still area 1–4** (left, top, right and bottom, each from 0 to 1). Use **Show still areas** to see them. To use a full mask, set `UFW_HUD_MASK=1` in the effect's preprocessor definitions and put a screen-sized `UFW_HudMask.png` (white marks the HUD) in `reshade-shaders\Textures`.
 5. **First-person weapon** (optional). If ReShade's depth works in the game (check with `DisplayDepth.fx`), raise **Keep near things still** until your hands and gun stop shaking.
 
+**To check it's working:** the add-on's tab says what the warp did in the last second before you opened the menu, for example "Working: warped 58 of 60 frames". The warp itself pauses while the menu is open. Under **Check it's working**, **Show uncovered edges** tints the strip the warp reveals at the screen's edge red. Close the menu and flick the mouse to see it. **Test turn** turns the picture by a fixed amount, even with the menu open.
+
 Press **F10** to compare the warp on and off. The add-on pauses itself while the cursor is showing (menus), while the ReShade menu is open and while the game isn't in front.
 
 ## Settings
