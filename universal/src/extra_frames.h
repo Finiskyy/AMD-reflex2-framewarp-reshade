@@ -53,6 +53,10 @@ bool ready();
 // Why it is not showing, or what it is doing; and frames a second shown, and the game's.
 std::string status();
 float shown_fps();
+// The display's refresh period, and how long before each refresh the layer aims its picture (0: unknown; then it aims
+// as soon as the previous refresh is over).
+float refresh_ms();
+float aim_margin_ms();
 float game_fps();
 void stop();
 // Lets go of the game's device and ends the layer's thread, waiting for it (never under the loader lock: from

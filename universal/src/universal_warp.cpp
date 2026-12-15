@@ -1264,6 +1264,8 @@ static void draw_overlay(effect_runtime *runtime)
 		ImGui::Text("Layer: %s", extra::status().c_str());
 		if (extra::showing())
 			ImGui::Text("Shown %.0f fps from %.0f game fps", extra::shown_fps(), extra::game_fps());
+		if (extra::showing() && extra::aim_margin_ms() > 0)
+			ImGui::Text("Each picture aimed %.1f ms before the refresh (every %.1f ms)", extra::aim_margin_ms(), extra::refresh_ms());
 	}
 	{
 		int cap = c.game_fps_cap;
@@ -1378,6 +1380,11 @@ static void draw_osd(effect_runtime *)
 	const bool reading = g_game_last_read_us.load() != 0 && now_us() - g_game_last_read_us.load() < 1000000;
 	if (!reading)
 		ImGui::Text("Mouse to screen: move the mouse");
+	else if (extra::showing() && extra::aim_margin_ms() > 0)
+		// The layer's picture is aimed `margin` before a refresh, taken by the compositor then, and shown a refresh
+		// later.
+		ImGui::Text("Mouse to screen: game %.1f ms, turning with extra frames %.1f ms", g_latency_game.value(),
+			std::max(0.0, extra::aim_margin_ms() + extra::refresh_ms() + c.warp.delay_ms - c.warp.ahead_ms));
 	else if (g_last_active)
 		ImGui::Text("Mouse to screen: game %.1f ms, with the warp %.1f ms", g_latency_game.value(), g_latency_warp.value());
 	else

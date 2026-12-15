@@ -96,7 +96,7 @@ The demo can also move the view sideways, by raymarching the old frame's depth. 
 ### How it works
 
 1. After ReShade's effects run, the add-on copies the game's frame into a texture shared with a separate D3D11 device of its own, and signals a shared GPU fence. The effect also writes a small texture with linear depth and the HUD still areas, which is copied alongside.
-2. On its own high-priority thread, the add-on waits for each display refresh (or its own timer), picks the newest copy the GPU has finished and warps it to the current mouse position. It then presents the result in a click-through, topmost window that covers the game's window exactly.
+2. On its own high-priority thread, the add-on waits until just before each display refresh (or its own timer), picks the newest copy the GPU has finished and warps it to the current mouse position. Aiming late matters: a picture aimed right after a refresh waits most of a refresh before Windows composites it, and then another refresh before it is shown. The add-on reads the refresh times from Windows' compositor and learns how long its drawing takes. It aims that long before the refresh, plus 1.5 ms to spare, so the turn you see is about one refresh old instead of two. The tab shows **Each picture aimed X ms before the refresh**. The on-screen counter shows the extra frames' mouse-to-screen time. It then presents the result in a click-through, topmost window that covers the game's window exactly.
 3. While that layer is visible, every picture you see comes from it: the effect leaves the game's own frames unwarped, so nothing is warped twice. The layer hides itself, and the game's frames show directly again, whenever the warp would pause (menus, the cursor showing, the ReShade menu open, the game out of focus, exclusive fullscreen).
 
 The FOV, edge, near-depth and still-area settings from the effect apply to the layer too. In performance mode the add-on uses the values it saw last.
@@ -105,6 +105,8 @@ The FOV, edge, near-depth and still-area settings from the effect apply to the l
 
 - **AMD Fluid Motion Frames (AFMF)** runs in the driver after ReShade. With **Warped extra frames** off, AFMF interpolates between frames that are already warped. With it on, AFMF would see the layer's window instead of the game, so use one or the other.
 - **FSR 3 Frame Generation inside the game** (or added with a mod such as OptiScaler) generates frames before ReShade's effects run. Only the real frames get warped. Extra frames work on top, but expect extra cost.
+
+Warping only shortens how old the **turn** is. Everything else, like movement, shooting and animation, is as late as the game's frames. When the GPU is at 100%, frames queue up and that delay grows by tens of milliseconds. The warp can't remove it; a limit just below what the game reaches can. If the counter shows the game's mouse-to-screen time well above two frames, set **Limit the game to** a few fps below its usual rate, or use the game's own limiter, so the GPU stays under 100%. Also, the layer is a window over the game, so Windows composites the two together. That can add a refresh compared with the game alone in borderless fullscreen. If extra frames feel later than the plain warp at a high refresh rate, keep them off.
 
 For lower latency overall, also turn on **AMD Anti-Lag** in Adrenalin. It's separate from this add-on and they work together.
 

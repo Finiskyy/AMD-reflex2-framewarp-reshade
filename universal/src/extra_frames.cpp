@@ -7,6 +7,7 @@
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi1_5.h>
+#include <dwmapi.h>
 #include <wrl/client.h>
 
 #define ImTextureID ImU64
@@ -36,16 +37,46 @@ static void say(const char *fmt, ...)
 	reshade::log::message(reshade::log::level::info, text);
 }
 
-static uint64_t now_us()
+static uint64_t qpc_to_us(uint64_t ticks)
 {
-	static const LONGLONG frequency = [] {
+	static const uint64_t frequency = [] {
 		LARGE_INTEGER f;
 		QueryPerformanceFrequency(&f);
-		return f.QuadPart;
+		return static_cast<uint64_t>(f.QuadPart);
 	}();
+	return ticks / frequency * 1000000 + (ticks % frequency) * 1000000 / frequency;
+}
+
+static uint64_t now_us()
+{
 	LARGE_INTEGER t;
 	QueryPerformanceCounter(&t);
-	return static_cast<uint64_t>(t.QuadPart / frequency * 1000000 + (t.QuadPart % frequency) * 1000000 / frequency);
+	return qpc_to_us(static_cast<uint64_t>(t.QuadPart));
+}
+
+// When the desktop compositor (DWM) next takes a picture from the layer: the next refresh of the display, and the time
+// between refreshes. False where it cannot be told (DWM timing unavailable, as under Wine).
+static bool next_refresh(uint64_t now, uint64_t &next, uint64_t &period)
+{
+	using GetTiming = HRESULT(WINAPI *)(HWND, void *);
+	static const GetTiming get = [] {
+		const HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+		return dwm != nullptr ? reinterpret_cast<GetTiming>(GetProcAddress(dwm, "DwmGetCompositionTimingInfo")) : nullptr;
+	}();
+	if (get == nullptr)
+		return false;
+	DWM_TIMING_INFO t = {};
+	t.cbSize = sizeof(t);
+	if (FAILED(get(nullptr, &t)) || t.qpcRefreshPeriod == 0 || t.qpcVBlank == 0)
+		return false;
+	period = qpc_to_us(t.qpcRefreshPeriod);
+	const uint64_t vblank = qpc_to_us(t.qpcVBlank);
+	if (period < 2000 || period > 50000)
+		return false;
+	next = vblank;
+	while (next <= now)
+		next += period;
+	return true;
 }
 
 static const int SLOTS = 3;
@@ -81,6 +112,7 @@ static std::atomic<bool> g_busy[SLOTS];
 static std::atomic<bool> g_showing{false}, g_ready{false}, g_stop{false};
 static std::atomic<AimFn> g_aim{nullptr};
 static std::atomic<float> g_shown_fps{0}, g_game_fps{0};
+static std::atomic<float> g_refresh_us{0}, g_margin_us{0};
 static std::mutex g_status_lock;
 static std::string g_status = "off";
 static HANDLE g_thread = nullptr;
@@ -117,6 +149,16 @@ std::string status()
 	std::lock_guard<std::mutex> lock(g_status_lock);
 	return g_status;
 }
+float refresh_ms()
+{
+	return g_refresh_us.load() / 1000;
+}
+
+float aim_margin_ms()
+{
+	return g_refresh_us.load() > 0 ? g_margin_us.load() / 1000 : 0;
+}
+
 float shown_fps()
 {
 	return g_shown_fps.load();
@@ -629,6 +671,7 @@ struct Layer
 	ComPtr<ID3D11Buffer> constants;
 	ComPtr<ID3D11SamplerState> smooth, exact;
 	ComPtr<ID3D11Fence> own;
+	HANDLE done_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	uint64_t own_value = 0, busy_until[SLOTS] = {};
 	// The game's side's textures, as opened here.
 	uint64_t generation = 0;
@@ -643,6 +686,10 @@ struct Layer
 	bool tearing = false;
 	DXGI_COLOR_SPACE_TYPE space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 	uint64_t last_serial = 0, next_us = 0;
+	// Aiming late: each picture is aimed and drawn just before the refresh it is for, so that it shows the mouse as
+	// late as it can. `margin_us`: how long before the refresh it starts, learnt from how long drawing takes.
+	uint64_t margin_us = 4000;
+	float draw_us = 0;
 	uint64_t fps_us = 0, fps_count = 0;
 	bool failed = false;
 };
@@ -1060,7 +1107,24 @@ static DWORD WINAPI presenter(void *)
 
 		// Pacing: the display's refresh (the swap chain's waitable object), or a rate of its own.
 		if (shared.options.fps <= 0)
+		{
 			WaitForSingleObjectEx(layer.waitable, 100, TRUE);
+			// Then wait again, until just before the compositor takes the next picture: aimed right after the previous
+			// refresh, the picture would wait most of a refresh before being taken.
+			uint64_t next = 0, period = 0;
+			const uint64_t after_wait = now_us();
+			if (next_refresh(after_wait, next, period))
+			{
+				if (layer.margin_us > period / 2)
+					layer.margin_us = period / 2;
+				if (next - after_wait < layer.margin_us)
+					next += period; // (too late for this one)
+				wait_until(next - layer.margin_us);
+				g_refresh_us.store(static_cast<float>(period));
+			}
+			else
+				g_refresh_us.store(0);
+		}
 		else
 		{
 			const uint64_t period = 1000000 / static_cast<uint64_t>(shared.options.fps);
@@ -1088,10 +1152,27 @@ static DWORD WINAPI presenter(void *)
 			continue;
 		layer.last_serial = std::max(layer.last_serial, shared.cap[slot].serial);
 		const AimFn aim = g_aim.load();
-		const Turn turn = aim != nullptr ? aim(shared.cap[slot].rendered, now_us()) : Turn{};
+		const uint64_t aimed = now_us();
+		const Turn turn = aim != nullptr ? aim(shared.cap[slot].rendered, aimed) : Turn{};
 		draw(layer, shared, slot, turn);
 		const UINT flags = shared.options.fps > 0 && layer.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
 		const HRESULT presented = layer.chain->Present(shared.options.fps > 0 ? 0 : 1, flags);
+		if (SUCCEEDED(presented) && shared.options.fps <= 0)
+		{
+			// How long from aiming to the card having drawn it: the margin is that and a millisecond and a half to
+			// spare, so that the picture is ready when the compositor takes it.
+			layer.context->Flush();
+			if (layer.own->GetCompletedValue() < layer.own_value)
+			{
+				layer.own->SetEventOnCompletion(layer.own_value, layer.done_event);
+				WaitForSingleObject(layer.done_event, 50);
+			}
+			const float took = static_cast<float>(now_us() - aimed);
+			layer.draw_us = layer.draw_us == 0 ? took : layer.draw_us * 0.9f + took * 0.1f;
+			const uint64_t want = static_cast<uint64_t>(std::max(layer.draw_us, took * 0.5f)) + 1500;
+			layer.margin_us = want > layer.margin_us ? want : (layer.margin_us * 15 + want) / 16;
+			g_margin_us.store(static_cast<float>(layer.margin_us));
+		}
 		if (FAILED(presented))
 		{
 			say("Universal Frame Warp extra frames: present failed (0x%08lX); the layer is made again", static_cast<unsigned long>(presented));
@@ -1118,6 +1199,7 @@ static DWORD WINAPI presenter(void *)
 	hide(layer);
 	close_textures(layer);
 	close_chain(layer);
+	CloseHandle(layer.done_event);
 	DestroyWindow(layer.window);
 	UnregisterClassW(kind.lpszClassName, kind.hInstance);
 	return 0;
